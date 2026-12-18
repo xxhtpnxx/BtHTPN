@@ -1,4 +1,4 @@
-// BtHTPN 1.6.0 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.7.0 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -8,6 +8,9 @@
 #import <arpa/inet.h>
 #import <net/if.h>
 #import <Security/Security.h>
+#import <spawn.h>
+#import <sys/wait.h>
+extern char **environ;
 
 #define MSG0(t, o, s)        ((t (*)(id, SEL))objc_msgSend)((o), sel_registerName(s))
 #define MSG1(t, o, s, a)     ((t (*)(id, SEL, __typeof__(a)))objc_msgSend)((o), sel_registerName(s), (a))
@@ -304,23 +307,65 @@ static NSString *WFIP(void) {
     return ip;
 }
 
-// Đọc mật khẩu Wi-Fi đã lưu từ keychain (SpringBoard thuộc nhóm "apple" nên đọc được).
+// Cache mật khẩu Wi-Fi: SSID -> password, lấy từ chương trình phụ bthtpnpw (có quyền keychain).
+static NSMutableDictionary *gPwCache;      // nil = chưa nạp
+static NSString *HelperPath(void) {
+    for (NSString *pre in @[@"/var/jb", @"/var/LIB", @""]) {
+        NSString *pth = [pre stringByAppendingString:@"/usr/libexec/bthtpnpw"];
+        if ([NSFileManager.defaultManager isExecutableFileAtPath:pth]) return pth;
+    }
+    return @"/var/jb/usr/libexec/bthtpnpw";
+}
+static void WFLoadPasswords(void (^done)(void)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableDictionary *m = [NSMutableDictionary new];
+        {
+            NSString *path = HelperPath();
+            int fds[2]; NSMutableData *buf = [NSMutableData new];
+            if (pipe(fds) == 0) {
+                posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+                posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+                posix_spawn_file_actions_addclose(&fa, fds[0]);
+                posix_spawn_file_actions_addclose(&fa, fds[1]);
+                const char *argv[] = { path.UTF8String, NULL };
+                pid_t pid = 0;
+                int rc = posix_spawn(&pid, path.UTF8String, &fa, NULL, (char *const *)argv, environ);
+                posix_spawn_file_actions_destroy(&fa);
+                close(fds[1]);
+                if (rc == 0) {
+                    char tmp[4096]; ssize_t n;
+                    while ((n = read(fds[0], tmp, sizeof tmp)) > 0) [buf appendBytes:tmp length:n];
+                    int st; waitpid(pid, &st, 0);
+                }
+                close(fds[0]);
+            }
+            for (NSString *line in [[[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"]) {
+                NSArray *parts = [line componentsSeparatedByString:@"\t"];
+                if (parts.count != 2) continue;
+                NSData *sd = [[NSData alloc] initWithBase64EncodedString:parts[0] options:0];
+                NSData *pd = [[NSData alloc] initWithBase64EncodedString:parts[1] options:0];
+                NSString *ss = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                NSString *pw = [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding];
+                if (ss.length && pw.length) m[ss] = pw;
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ gPwCache = m; if (done) done(); });
+    });
+}
 static NSString *WFPassword(NSString *ssid) {
     if (!ssid.length) return nil;
-    for (NSString *svc in @[@"AirPort", ssid]) {
-        NSMutableDictionary *q = [@{
-            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
-            (__bridge id)kSecAttrAccount: ssid,
-            (__bridge id)kSecReturnData: @YES,
-            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
-        } mutableCopy];
-        if ([svc isEqualToString:@"AirPort"]) q[(__bridge id)kSecAttrService] = @"AirPort";
-        CFTypeRef r = NULL;
-        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &r);
-        if (st == errSecSuccess && r) {
-            NSString *pw = [[NSString alloc] initWithData:(__bridge_transfer NSData *)r encoding:NSUTF8StringEncoding];
-            if (pw.length) return pw;
-        }
+    if (gPwCache[ssid]) return gPwCache[ssid];
+    // thử đọc trực tiếp (phòng khi process có quyền)
+    NSDictionary *q = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrAccount: ssid,
+        (__bridge id)kSecReturnData: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+    };
+    CFTypeRef r = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &r) == errSecSuccess && r) {
+        NSString *pw = [[NSString alloc] initWithData:(__bridge_transfer NSData *)r encoding:NSUTF8StringEncoding];
+        if (pw.length) return pw;
     }
     return nil;
 }
@@ -415,6 +460,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 @property (nonatomic) BOOL sheetRevealed;
 @property (nonatomic, strong) NSArray *saved;       // @[@{@"ssid",@"pass",@"sec"}]
 @property (nonatomic) BOOL savedReveal;
+@property (nonatomic) BOOL pwLoading;
 @end
 
 @implementation BtHTPNPanel
@@ -670,6 +716,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
         self.dim.alpha = 1; self.card.alpha = 1; self.card.transform = CGAffineTransformIdentity;
     } completion:nil];
     [self applyMode];
+    if (!gPwCache) WFLoadPasswords(nil);
     if (self.mode == 2) [self savedReload];
     else if (self.mode == 1) [self wifiScan];
     else if ([self powered]) [self setScan:YES];   // tự quét khi mở
@@ -1062,8 +1109,12 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 #pragma mark Saved passwords mode
 
 - (void)savedReload {
-    self.subtitle.text = @"Mạng đã lưu trên máy này";
     [self updateScanButton];
+    if (!gPwCache && !self.pwLoading) {        // nạp mật khẩu lần đầu
+        self.pwLoading = YES;
+        self.subtitle.text = @"Đang đọc mật khẩu…";
+        WFLoadPasswords(^{ self.pwLoading = NO; if (self.mode == 2) [self savedReload]; });
+    }
     NSMutableArray *rows = [NSMutableArray new];
     NSMutableSet *seen = [NSMutableSet new];
     for (id n in WFKnown()) {
@@ -1158,7 +1209,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 - (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)sec { if (self.mode == 2) return 36; if (self.mode == 1) return sec == 0 ? 4 : 36; return [self kind:sec] == 0 ? 4 : 36; }
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
-    if (self.mode == 2) return self.saved.count ? @"Chạm một mạng để xem mã QR, sao chép mật khẩu, hoặc quên. Bấm “Hiện” để xem tất cả mật khẩu." : nil;
+    if (self.mode == 2) return self.saved.count ? @"Mật khẩu của chính các mạng máy này đã lưu. Chạm để xem QR / sao chép, bấm “Hiện” để xem hết." : nil;
     if (self.mode == 1) return sec == 2 ? @"Chạm để kết nối. Vuốt trái mạng đã lưu để xem mật khẩu/QR hoặc quên. Chạm mạng đang dùng để xem chi tiết." : nil;
     NSInteger s = [self kind:sec];
     if (s == 1 && self.paired.count) return @"Vuốt trái một thiết bị để đổi tên hoặc quên.";

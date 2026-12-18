@@ -10,7 +10,7 @@ BtHTPN_CFLAGS = -fobjc-arc -fno-modules
 
 include $(THEOS)/makefiles/tweak.mk
 
-SUBPROJECTS += BtHTPNApp
+SUBPROJECTS += BtHTPNApp bthtpnpw
 include $(THEOS_MAKE_PATH)/aggregate.mk
 
 after-install::
