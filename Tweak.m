@@ -1,11 +1,13 @@
-// BtHTPN 1.4.0 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.5.0 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #import <notify.h>
 #import <dlfcn.h>
 #import <ifaddrs.h>
 #import <arpa/inet.h>
 #import <net/if.h>
+#import <Security/Security.h>
 
 #define MSG0(t, o, s)        ((t (*)(id, SEL))objc_msgSend)((o), sel_registerName(s))
 #define MSG1(t, o, s, a)     ((t (*)(id, SEL, __typeof__(a)))objc_msgSend)((o), sel_registerName(s), (a))
@@ -302,6 +304,51 @@ static NSString *WFIP(void) {
     return ip;
 }
 
+// Đọc mật khẩu Wi-Fi đã lưu từ keychain (SpringBoard thuộc nhóm "apple" nên đọc được).
+static NSString *WFPassword(NSString *ssid) {
+    if (!ssid.length) return nil;
+    for (NSString *svc in @[@"AirPort", ssid]) {
+        NSMutableDictionary *q = [@{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrAccount: ssid,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        } mutableCopy];
+        if ([svc isEqualToString:@"AirPort"]) q[(__bridge id)kSecAttrService] = @"AirPort";
+        CFTypeRef r = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &r);
+        if (st == errSecSuccess && r) {
+            NSString *pw = [[NSString alloc] initWithData:(__bridge_transfer NSData *)r encoding:NSUTF8StringEncoding];
+            if (pw.length) return pw;
+        }
+    }
+    return nil;
+}
+
+static NSString *WFQREscape(NSString *s) {
+    NSMutableString *m = [s mutableCopy];
+    for (NSString *ch in @[@"\\", @";", @",", @":", @"\""])
+        [m replaceOccurrencesOfString:ch withString:[@"\\" stringByAppendingString:ch] options:0 range:NSMakeRange(0, m.length)];
+    return m;
+}
+// Chuẩn QR Wi-Fi: WIFI:T:WPA;S:<ssid>;P:<pass>;;
+static NSString *WFQRPayload(NSString *ssid, NSString *pw, NSString *sec) {
+    NSString *t = sec ? ([sec isEqualToString:@"WEP"] ? @"WEP" : @"WPA") : @"nopass";
+    return [NSString stringWithFormat:@"WIFI:T:%@;S:%@;P:%@;;", t, WFQREscape(ssid), WFQREscape(pw ?: @"")];
+}
+static UIImage *WFQRImage(NSString *payload, CGFloat side) {
+    CIFilter *f = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    [f setValue:[payload dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
+    [f setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *ci = f.outputImage; if (!ci) return nil;
+    CGFloat scale = side / ci.extent.size.width;
+    ci = [ci imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    static CIContext *ctx; if (!ctx) ctx = [CIContext contextWithOptions:nil];
+    CGImageRef cg = [ctx createCGImage:ci fromRect:ci.extent];
+    UIImage *img = [UIImage imageWithCGImage:cg]; CGImageRelease(cg);
+    return img;
+}
+
 static void (^gScanDone)(NSArray *);
 static void WFScanCB(WFRef dev, CFArrayRef res, int err, void *ctx) {
     NSArray *a = res ? [(__bridge NSArray *)res copy] : @[];
@@ -363,6 +410,9 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 @property (nonatomic, copy) NSString *wifiJoining;
 @property (nonatomic) BOOL wifiScanning;
 @property (nonatomic) NSUInteger ticks;
+@property (nonatomic, strong) UIViewController *sheetVC;
+@property (nonatomic, copy) NSString *sheetPassword;
+@property (nonatomic) BOOL sheetRevealed;
 @end
 
 @implementation BtHTPNPanel
@@ -801,21 +851,111 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     [self presentViewController:ac animated:YES completion:nil];
 }
 
-- (void)wifiTapCurrent {
-    id cur = self.wifiCur; if (!cur) return;
-    NSString *ss = WFSSID(cur);
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:ss
-        message:[NSString stringWithFormat:@"IP: %@ · Tín hiệu %d dBm", WFIP() ?: @"—", WFRSSI(cur)] preferredStyle:UIAlertControllerStyleActionSheet];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Ngắt kết nối" style:UIAlertActionStyleDefault handler:^(id _) {
-        WFDisconnect(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self reload]; });
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Quên mạng này" style:UIAlertActionStyleDestructive handler:^(id _) {
-        WFForget(cur); WFDisconnect(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self reload]; });
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
-    ac.popoverPresentationController.sourceView = self.card;
-    ac.popoverPresentationController.sourceRect = CGRectMake(self.card.bounds.size.width / 2, 120, 1, 1);
-    [self presentViewController:ac animated:YES completion:nil];
+- (void)wifiShowDetail:(id)net {
+    NSString *ss = WFSSID(net);
+    NSString *sec = WFSecurity(net);
+    NSString *pw = WFPassword(ss);
+    [self showWifiCard:ss security:sec password:pw rssi:WFRSSI(net) connected:[ss isEqualToString:WFSSID(self.wifiCur)]];
+}
+
+- (void)wifiTapCurrent { if (self.wifiCur) [self wifiShowDetail:self.wifiCur]; }
+
+// Thẻ chi tiết: SSID, mật khẩu (hiện/ẩn, sao chép), mã QR, ngắt/quên.
+- (void)showWifiCard:(NSString *)ss security:(NSString *)sec password:(NSString *)pw rssi:(int)rssi connected:(BOOL)connected {
+    UIViewController *vc = [UIViewController new];
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.view.backgroundColor = [UIColor colorWithWhite:0 alpha:0.5];
+    UITapGestureRecognizer *bg = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissSheet:)];
+    bg.cancelsTouchesInView = NO; [vc.view addGestureRecognizer:bg]; self.sheetVC = vc;
+
+    CGFloat W = MIN(self.card.bounds.size.width - 40, 320), X = (self.view.bounds.size.width - W) / 2;
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(X, 0, W, 0)];
+    box.backgroundColor = [UIColor colorWithWhite:0.1 alpha:1]; box.layer.cornerRadius = 24; box.layer.cornerCurve = kCACornerCurveContinuous; box.clipsToBounds = YES;
+    CGFloat y = 22;
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(20, y, W - 40, 26)];
+    t.text = ss; t.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold]; t.textColor = UIColor.whiteColor; t.adjustsFontSizeToFitWidth = YES; t.minimumScaleFactor = 0.7;
+    [box addSubview:t]; y += 30;
+    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(20, y, W - 40, 18)];
+    NSString *ip4 = connected ? WFIP() : nil;
+    sub.text = ip4 ? [NSString stringWithFormat:@"%@ · %d dBm · %@", sec ?: @"Mạng mở", rssi, ip4] : [NSString stringWithFormat:@"%@ · %d dBm", sec ?: @"Mạng mở", rssi];
+    sub.font = [UIFont systemFontOfSize:13]; sub.textColor = [UIColor colorWithWhite:1 alpha:0.5]; [box addSubview:sub]; y += 30;
+
+    // QR
+    NSString *payload = WFQRPayload(ss, pw, sec);
+    UIImage *qr = WFQRImage(payload, 440);
+    if (qr && (pw.length || !sec)) {
+        CGFloat qs = 180;
+        UIView *qrbg = [[UIView alloc] initWithFrame:CGRectMake((W - qs - 24) / 2, y, qs + 24, qs + 24)];
+        qrbg.backgroundColor = UIColor.whiteColor; qrbg.layer.cornerRadius = 16;
+        UIImageView *qi = [[UIImageView alloc] initWithFrame:CGRectMake(12, 12, qs, qs)];
+        qi.image = qr; qi.layer.magnificationFilter = kCAFilterNearest; [qrbg addSubview:qi];
+        [box addSubview:qrbg]; y += qs + 24 + 14;
+        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(20, y, W - 40, 16)];
+        hint.text = @"Quét mã bằng Camera để vào mạng"; hint.textAlignment = NSTextAlignmentCenter;
+        hint.font = [UIFont systemFontOfSize:12]; hint.textColor = [UIColor colorWithWhite:1 alpha:0.45]; [box addSubview:hint]; y += 24;
+    }
+
+    // Password row
+    UIView *pr = [[UIView alloc] initWithFrame:CGRectMake(16, y, W - 32, 48)];
+    pr.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08]; pr.layer.cornerRadius = 12;
+    UILabel *pl = [[UILabel alloc] initWithFrame:CGRectMake(14, 0, W - 32 - 92, 48)];
+    pl.font = [UIFont monospacedSystemFontOfSize:16 weight:UIFontWeightMedium]; pl.textColor = UIColor.whiteColor;
+    if (pw.length) { pl.text = @"••••••••"; self.sheetPassword = pw; }
+    else { pl.text = sec ? @"Chưa lấy được mật khẩu" : @"Mạng mở (không mật khẩu)"; pl.font = [UIFont systemFontOfSize:14]; pl.textColor = [UIColor colorWithWhite:1 alpha:0.45]; }
+    pl.tag = 71; [pr addSubview:pl];
+    if (pw.length) {
+        self.sheetRevealed = NO;
+        UIButton *eye = [UIButton buttonWithType:UIButtonTypeSystem]; eye.frame = CGRectMake(W - 32 - 84, 8, 32, 32); eye.tag = 72;
+        [eye setImage:[UIImage systemImageNamed:@"eye"] forState:UIControlStateNormal]; eye.tintColor = UIColor.systemBlueColor;
+        [eye addTarget:self action:@selector(toggleReveal:) forControlEvents:UIControlEventTouchUpInside]; [pr addSubview:eye];
+        UIButton *copy = [UIButton buttonWithType:UIButtonTypeSystem]; copy.frame = CGRectMake(W - 32 - 44, 8, 32, 32);
+        [copy setImage:[UIImage systemImageNamed:@"doc.on.doc"] forState:UIControlStateNormal]; copy.tintColor = UIColor.systemBlueColor;
+        [copy addTarget:self action:@selector(copyPassword) forControlEvents:UIControlEventTouchUpInside]; [pr addSubview:copy];
+    }
+    [box addSubview:pr]; y += 48 + 14;
+
+    // actions
+    if (connected) {
+        UIButton *dis = [self sheetButton:@"Ngắt kết nối" color:UIColor.systemOrangeColor frame:CGRectMake(16, y, W - 32, 44)];
+        [dis addTarget:self action:@selector(sheetDisconnect) forControlEvents:UIControlEventTouchUpInside]; [box addSubview:dis]; y += 52;
+    }
+    UIButton *forget = [self sheetButton:@"Quên mạng này" color:UIColor.systemRedColor frame:CGRectMake(16, y, W - 32, 44)];
+    objc_setAssociatedObject(forget, "ss", ss, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [forget addTarget:self action:@selector(sheetForget:) forControlEvents:UIControlEventTouchUpInside]; [box addSubview:forget]; y += 52 + 8;
+
+    box.frame = CGRectMake(X, (self.view.bounds.size.height - (y)) / 2, W, y);
+    [vc.view addSubview:box];
+    box.transform = CGAffineTransformMakeScale(0.9, 0.9); box.alpha = 0;
+    [self presentViewController:vc animated:NO completion:^{
+        [UIView animateWithDuration:0.28 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.5 options:0 animations:^{ box.transform = CGAffineTransformIdentity; box.alpha = 1; } completion:nil];
+    }];
+}
+
+- (UIButton *)sheetButton:(NSString *)title color:(UIColor *)color frame:(CGRect)f {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem]; b.frame = f;
+    [b setTitle:title forState:UIControlStateNormal]; [b setTitleColor:color forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    b.backgroundColor = [color colorWithAlphaComponent:0.14]; b.layer.cornerRadius = 12;
+    return b;
+}
+- (void)dismissSheet:(UITapGestureRecognizer *)g {
+    if ([g.view hitTest:[g locationInView:g.view] withEvent:nil] != g.view) return;
+    [self.sheetVC dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)toggleReveal:(UIButton *)b {
+    self.sheetRevealed = !self.sheetRevealed;
+    UILabel *pl = (UILabel *)[b.superview viewWithTag:71];
+    pl.text = self.sheetRevealed ? self.sheetPassword : @"••••••••";
+    [b setImage:[UIImage systemImageNamed:self.sheetRevealed ? @"eye.slash" : @"eye"] forState:UIControlStateNormal];
+}
+- (void)copyPassword { if (self.sheetPassword) { UIPasteboard.generalPasteboard.string = self.sheetPassword; [self toast:@"Đã sao chép mật khẩu"]; } }
+- (void)sheetDisconnect { WFDisconnect(); [self.sheetVC dismissViewControllerAnimated:YES completion:nil]; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self reload]; }); }
+- (void)sheetForget:(UIButton *)b {
+    NSString *ss = objc_getAssociatedObject(b, "ss");
+    id net = WFKnownNamed(ss) ?: ([ss isEqualToString:WFSSID(self.wifiCur)] ? self.wifiCur : nil);
+    if (net) { WFForget(net); if ([ss isEqualToString:WFSSID(self.wifiCur)]) WFDisconnect(); }
+    [self.sheetVC dismissViewControllerAnimated:YES completion:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self reload]; });
 }
 
 // --- bảng Wi-Fi: 0 = nguồn, 1 = mạng hiện tại, 2 = mạng xung quanh
@@ -868,8 +1008,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
         }
         int rssi = WFRSSI(cur);
         c.textLabel.text = WFSSID(cur);
-        NSString *ip4 = WFIP();
-        c.detailTextLabel.text = ip4 ? [NSString stringWithFormat:@"Đã kết nối · %@", ip4] : @"Đã kết nối";
+        c.detailTextLabel.text = [NSString stringWithFormat:@"Đã kết nối · %d dBm", rssi];
         c.detailTextLabel.textColor = UIColor.systemGreenColor;
         c.imageView.image = WFSignalImage(rssi, 18); c.imageView.tintColor = UIColor.systemBlueColor;
         UIImageView *info = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"info.circle"]];
@@ -890,6 +1029,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     NSMutableArray *bits = [NSMutableArray new];
     if (known) [bits addObject:@"Đã lưu"];
     [bits addObject:sec ?: @"Mạng mở"];
+    [bits addObject:[NSString stringWithFormat:@"%d dBm", rssi]];
     c.detailTextLabel.text = [bits componentsJoinedByString:@" · "];
     if (known) c.detailTextLabel.textColor = [UIColor colorWithRed:0.45 green:0.75 blue:1 alpha:0.9];
     c.imageView.image = WFSignalImage(rssi, 18); c.imageView.tintColor = [UIColor colorWithWhite:1 alpha:0.75];
@@ -947,7 +1087,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 - (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)sec { if (self.mode == 1) return sec == 0 ? 4 : 36; return [self kind:sec] == 0 ? 4 : 36; }
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
-    if (self.mode == 1) return sec == 2 ? @"Chạm vào mạng để kết nối. Chạm mạng đang dùng để ngắt hoặc quên." : nil;
+    if (self.mode == 1) return sec == 2 ? @"Chạm để kết nối. Vuốt trái mạng đã lưu để xem mật khẩu/QR hoặc quên. Chạm mạng đang dùng để xem chi tiết." : nil;
     NSInteger s = [self kind:sec];
     if (s == 1 && self.paired.count) return @"Vuốt trái một thiết bị để đổi tên hoặc quên.";
     if (s == 2) return @"Đặt tai nghe/loa vào chế độ ghép đôi để thấy ở đây.";
@@ -1111,7 +1251,13 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
         if (![self.wifiKnown containsObject:WFSSID(n)]) return nil;
         UIContextualAction *f = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Quên"
             handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { done(YES); WFForget(n); [self reload]; }];
-        return [UISwipeActionsConfiguration configurationWithActions:@[f]];
+        f.image = [UIImage systemImageNamed:@"trash"];
+        UIContextualAction *info = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"Chi tiết"
+            handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { done(YES); [self wifiShowDetail:n]; }];
+        info.image = [UIImage systemImageNamed:@"qrcode"]; info.backgroundColor = UIColor.systemBlueColor;
+        UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:@[f, info]];
+        cfg.performsFirstActionWithFullSwipe = NO;
+        return cfg;
     }
     if ([self kind:ip.section] != 1 || ip.row >= (NSInteger)self.paired.count) return nil;
     id d = self.paired[ip.row];

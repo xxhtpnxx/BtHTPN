@@ -5,7 +5,7 @@ include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = BtHTPN
 BtHTPN_FILES = Tweak.m
-BtHTPN_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore
+BtHTPN_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore CoreImage Security
 BtHTPN_CFLAGS = -fobjc-arc -fno-modules
 
 include $(THEOS)/makefiles/tweak.mk
