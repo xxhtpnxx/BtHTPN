@@ -31,6 +31,8 @@ jobs:
       - name: Build rootless package
         run: |
           export THEOS=~/theos
+          export PATH="$(brew --prefix)/bin:$PATH"
+          which ldid
           set -o pipefail
           gmake -j4 package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless 2>&1 | tee build.log
 
