@@ -1,4 +1,4 @@
-// BtHTPN 1.7.0 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.8.0 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -435,7 +435,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 
 #pragma mark - Panel
 
-@interface BtHTPNPanel () <UITableViewDataSource, UITableViewDelegate>
+@interface BtHTPNPanel () <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
 @property (nonatomic, strong) UIWindow *win;
 @property (nonatomic, strong) UIView *dim, *card;
 @property (nonatomic, strong) UITableView *table;
@@ -461,6 +461,8 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 @property (nonatomic, strong) NSArray *saved;       // @[@{@"ssid",@"pass",@"sec"}]
 @property (nonatomic) BOOL savedReveal;
 @property (nonatomic) BOOL pwLoading;
+@property (nonatomic, strong) UISearchBar *searchBar;
+@property (nonatomic, copy) NSString *searchText;
 @end
 
 @implementation BtHTPNPanel
@@ -791,6 +793,16 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     self.table.rowHeight = 60; self.table.sectionHeaderTopPadding = 6;
     self.table.separatorColor = [UIColor colorWithWhite:1 alpha:0.08];
     [self.card addSubview:self.table];
+
+    self.searchBar = [[UISearchBar alloc] initWithFrame:CGRectMake(0, 0, 320, 44)];
+    self.searchBar.delegate = self;
+    self.searchBar.placeholder = @"Tìm theo tên mạng";
+    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
+    self.searchBar.barStyle = UIBarStyleBlack;
+    self.searchBar.keyboardAppearance = UIKeyboardAppearanceDark;
+    self.searchBar.tintColor = UIColor.systemBlueColor;
+    self.searchBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
     [self updateScanButton];
 }
 
@@ -814,6 +826,8 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 #pragma mark Wi-Fi mode
 
 - (void)applyMode {
+    if (self.mode == 2) { if (self.table.tableHeaderView != self.searchBar) self.table.tableHeaderView = self.searchBar; }
+    else { if (self.table.tableHeaderView) { [self.searchBar resignFirstResponder]; self.table.tableHeaderView = nil; } }
     UIImageView *logo = (UIImageView *)[self.card viewWithTag:11];
     UILabel *title = (UILabel *)[self.card viewWithTag:12];
     UIImageSymbolConfiguration *ic = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightBold];
@@ -1108,6 +1122,19 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 
 #pragma mark Saved passwords mode
 
+- (NSArray *)savedShown {
+    if (!self.searchText.length) return self.saved ?: @[];
+    NSString *q = self.searchText;
+    NSMutableArray *a = [NSMutableArray new];
+    for (NSDictionary *r in self.saved)
+        if ([r[@"ssid"] rangeOfString:q options:NSCaseInsensitiveSearch].location != NSNotFound) [a addObject:r];
+    return a;
+}
+
+- (void)searchBar:(UISearchBar *)sb textDidChange:(NSString *)text { self.searchText = text; [self.table reloadData]; }
+- (void)searchBarSearchButtonClicked:(UISearchBar *)sb { [sb resignFirstResponder]; }
+- (void)searchBarCancelButtonClicked:(UISearchBar *)sb { sb.text = @""; self.searchText = @""; [sb resignFirstResponder]; [self.table reloadData]; }
+
 - (void)savedReload {
     [self updateScanButton];
     if (!gPwCache && !self.pwLoading) {        // nạp mật khẩu lần đầu
@@ -1148,11 +1175,13 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     c.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     c.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.55];
     UIView *sel = [UIView new]; sel.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12]; c.selectedBackgroundView = sel;
-    if (!self.saved.count) {
-        c.textLabel.text = @"Chưa có mạng nào được lưu"; c.textLabel.font = [UIFont systemFontOfSize:15]; c.textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+    NSArray *list = [self savedShown];
+    if (!list.count) {
+        c.textLabel.text = self.searchText.length ? @"Không tìm thấy mạng nào" : @"Chưa có mạng nào được lưu";
+        c.textLabel.font = [UIFont systemFontOfSize:15]; c.textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.45];
         c.selectionStyle = UITableViewCellSelectionStyleNone; return c;
     }
-    NSDictionary *r = self.saved[ip.row];
+    NSDictionary *r = list[ip.row];
     NSString *pass = r[@"pass"];
     c.textLabel.text = r[@"ssid"];
     c.imageView.image = [UIImage systemImageNamed:@"wifi" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]];
@@ -1172,7 +1201,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { if (self.mode == 2) return 1; if (self.mode == 1) return [self wfSections]; return [self powered] ? 4 : 2; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
-    if (self.mode == 2) return MAX(1, (NSInteger)self.saved.count);
+    if (self.mode == 2) return MAX(1, (NSInteger)[self savedShown].count);
     if (self.mode == 1) return [self wfRows:sec];
     NSInteger s = [self kind:sec];
     if (s == 0) return 1;
@@ -1360,8 +1389,10 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)rip {
     [tv deselectRowAtIndexPath:rip animated:YES];
     if (self.mode == 2) {
-        if (rip.row < (NSInteger)self.saved.count) {
-            NSDictionary *r = self.saved[rip.row];
+        [self.searchBar resignFirstResponder];
+        NSArray *list = [self savedShown];
+        if (rip.row < (NSInteger)list.count) {
+            NSDictionary *r = list[rip.row];
             NSString *cur = WFSSID(self.wifiCur);
             [self showWifiCard:r[@"ssid"] security:([r[@"sec"] length] ? r[@"sec"] : nil) password:([r[@"pass"] length] ? r[@"pass"] : nil) rssi:0 connected:[r[@"ssid"] isEqualToString:cur]];
         }
@@ -1379,8 +1410,9 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
     if (self.mode == 2) {
-        if (ip.row >= (NSInteger)self.saved.count) return nil;
-        NSString *ss = self.saved[ip.row][@"ssid"];
+        NSArray *list = [self savedShown];
+        if (ip.row >= (NSInteger)list.count) return nil;
+        NSString *ss = list[ip.row][@"ssid"];
         UIContextualAction *f = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Quên"
             handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { done(YES); id net = WFKnownNamed(ss); if (net) WFForget(net); [self reload]; }];
         f.image = [UIImage systemImageNamed:@"trash"];
