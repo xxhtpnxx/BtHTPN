@@ -1,4 +1,4 @@
-// BtHTPN 1.8.0 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.8.1 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -696,6 +696,9 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 
 - (void)toggle { (self.win && !self.win.hidden) ? [self hide] : [self show]; }
 
+// Tự làm mới định kỳ cho BT/Wi-Fi, bỏ qua tab Đã lưu (tránh tắt bàn phím khi đang tìm kiếm).
+- (void)tick { if (self.mode == 2) return; [self reload]; }
+
 - (void)show {
     if (!self.win) {
         UIWindowScene *sc = [self scene];
@@ -711,7 +714,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     [self layoutCard];
     [self reload];
     [self.timer invalidate];
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(reload) userInfo:nil repeats:YES];
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(tick) userInfo:nil repeats:YES];
 
     self.dim.alpha = 0; self.card.alpha = 0; self.card.transform = CGAffineTransformMakeScale(0.92, 0.92);
     [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.5 options:0 animations:^{
@@ -1131,6 +1134,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     return a;
 }
 
+- (void)searchBarTextDidBeginEditing:(UISearchBar *)sb { [self.win makeKeyAndVisible]; }
 - (void)searchBar:(UISearchBar *)sb textDidChange:(NSString *)text { self.searchText = text; [self.table reloadData]; }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)sb { [sb resignFirstResponder]; }
 - (void)searchBarCancelButtonClicked:(UISearchBar *)sb { sb.text = @""; self.searchText = @""; [sb resignFirstResponder]; [self.table reloadData]; }
