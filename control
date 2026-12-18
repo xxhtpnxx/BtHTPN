@@ -1,6 +1,6 @@
 Package: com.htpn.bthtpn
 Name: BtHTPN
-Version: 1.2.0
+Version: 1.3.0
 Architecture: iphoneos-arm
 Description: Quan ly Bluetooth: ket noi/ngat, quet & ghep doi thiet bi xung quanh, bat/tat BT. Bam icon de mo.
 Maintainer: HTPN

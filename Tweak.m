@@ -1,4 +1,4 @@
-// BtHTPN 1.1.0 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.3.0 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <notify.h>
@@ -19,9 +19,212 @@ static NSString *DevName(id d) {
     return n.length ? n : (DevAddr(d).length ? DevAddr(d) : @"Thiết bị không tên");
 }
 
+static NSUserDefaults *Prefs(void) {
+    static NSUserDefaults *d; static dispatch_once_t t;
+    dispatch_once(&t, ^{
+        d = [[NSUserDefaults alloc] initWithSuiteName:@"com.htpn.bthtpn"];
+        [d registerDefaults:@{@"notifyConnect": @YES, @"notifyLow": @YES, @"lowLevel": @20}];
+    });
+    return d;
+}
+static NSString *Nick(id d) { NSString *n = [Prefs() dictionaryForKey:@"nicknames"][DevAddr(d)]; return n.length ? n : nil; }
+static NSString *DisplayName(id d) { return Nick(d) ?: DevName(d); }
+static void SetNick(id d, NSString *n) {
+    NSMutableDictionary *m = [[Prefs() dictionaryForKey:@"nicknames"] mutableCopy] ?: [NSMutableDictionary new];
+    NSString *t = [n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (t.length) m[DevAddr(d)] = t; else [m removeObjectForKey:DevAddr(d)];
+    [Prefs() setObject:m forKey:@"nicknames"]; [Prefs() synchronize];
+}
+static int IntSel(id d, const char *sel) { return RESP(d, sel) ? MSG0(int, d, sel) : -1; }
+// main level (-1 if unknown)
+static int BatteryLevel(id d) {
+    if (RESP(d, "supportsBatteryLevel") && !MSG0(BOOL, d, "supportsBatteryLevel")) return -1;
+    int l = IntSel(d, "batteryLevel");
+    return (l > 0 && l <= 100) ? l : -1;
+}
+// "Trái 80% · Phải 75% · Hộp 50%" for AirPods-like devices, else "Pin 80%"
+static NSString *BatteryText(id d) {
+    NSMutableArray *parts = [NSMutableArray new];
+    int l = IntSel(d, "batteryLevelLeft"), r = IntSel(d, "batteryLevelRight"), c = IntSel(d, "batteryLevelCase");
+    if (l > 0 && l <= 100) [parts addObject:[NSString stringWithFormat:@"Trái %d%%", l]];
+    if (r > 0 && r <= 100) [parts addObject:[NSString stringWithFormat:@"Phải %d%%", r]];
+    if (c > 0 && c <= 100) [parts addObject:[NSString stringWithFormat:@"Hộp %d%%", c]];
+    if (parts.count) return [parts componentsJoinedByString:@" · "];
+    int b = BatteryLevel(d);
+    return b > 0 ? [NSString stringWithFormat:@"Pin %d%%", b] : nil;
+}
+static NSString *BatterySymbol(int lvl) {
+    if (lvl <= 10) return @"battery.0";
+    if (lvl <= 35) return @"battery.25";
+    if (lvl <= 60) return @"battery.50";
+    if (lvl <= 85) return @"battery.75";
+    return @"battery.100";
+}
+
+#pragma mark - Banner (thông báo nhỏ dưới Dynamic Island)
+
+@interface BtHTPNPassWindow : UIWindow
+@end
+@implementation BtHTPNPassWindow
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e { UIView *v = [super hitTest:p withEvent:e]; return (v == self || v == self.rootViewController.view) ? nil : v; }
+@end
+
+@interface BtHTPNBanner : NSObject
+@property (nonatomic, strong) UIWindow *win;
+@property (nonatomic, strong) UIView *pill;
+@property (nonatomic) NSUInteger token;
++ (instancetype)shared;
+- (void)showIcon:(NSString *)sym tint:(UIColor *)tint title:(NSString *)title subtitle:(NSString *)sub;
+@end
+
+@class BtHTPNPanel;
+@interface BtHTPNPanel : UIViewController
++ (instancetype)shared;
+- (void)toggle;
+@end
+
+@implementation BtHTPNBanner
++ (instancetype)shared { static BtHTPNBanner *b; static dispatch_once_t t; dispatch_once(&t, ^{ b = [BtHTPNBanner new]; }); return b; }
+
+- (UIWindowScene *)scene {
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
+        if ([s isKindOfClass:UIWindowScene.class] && s.activationState == UISceneActivationStateForegroundActive) return (UIWindowScene *)s;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) return (UIWindowScene *)s;
+    return nil;
+}
+
+- (void)showIcon:(NSString *)sym tint:(UIColor *)tint title:(NSString *)title subtitle:(NSString *)sub {
+    if (!self.win) {
+        UIWindowScene *sc = [self scene];
+        self.win = sc ? [[BtHTPNPassWindow alloc] initWithWindowScene:sc] : [[BtHTPNPassWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+        self.win.windowLevel = UIWindowLevelStatusBar + 200;
+        self.win.backgroundColor = UIColor.clearColor;
+        UIViewController *vc = [UIViewController new]; vc.view.backgroundColor = UIColor.clearColor;
+        self.win.rootViewController = vc;
+    }
+    [self.pill removeFromSuperview];
+    self.win.frame = UIScreen.mainScreen.bounds;
+    self.win.hidden = NO;
+
+    CGFloat W = self.win.bounds.size.width, w = MIN(W - 24, 380), h = 64;
+    CGFloat top = self.win.safeAreaInsets.top > 0 ? self.win.safeAreaInsets.top - 4 : 44;
+    UIView *pill = [[UIView alloc] initWithFrame:CGRectMake((W - w) / 2, top, w, h)];
+    pill.backgroundColor = [UIColor colorWithWhite:0.04 alpha:0.97];
+    pill.layer.cornerRadius = h / 2; pill.layer.cornerCurve = kCACornerCurveContinuous;
+    pill.layer.shadowColor = UIColor.blackColor.CGColor; pill.layer.shadowOpacity = 0.35; pill.layer.shadowRadius = 14; pill.layer.shadowOffset = CGSizeMake(0, 6);
+
+    UIView *circle = [[UIView alloc] initWithFrame:CGRectMake(10, 10, 44, 44)];
+    circle.backgroundColor = [tint colorWithAlphaComponent:0.22]; circle.layer.cornerRadius = 22;
+    UIImageView *ic = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:sym withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold]]];
+    ic.tintColor = tint; ic.contentMode = UIViewContentModeCenter; ic.frame = circle.bounds;
+    [circle addSubview:ic]; [pill addSubview:circle];
+
+    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(64, 12, w - 80, 21)];
+    t.text = title; t.textColor = UIColor.whiteColor; t.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [pill addSubview:t];
+    UILabel *st = [[UILabel alloc] initWithFrame:CGRectMake(64, 33, w - 80, 19)];
+    st.text = sub; st.textColor = [UIColor colorWithWhite:1 alpha:0.6]; st.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    [pill addSubview:st];
+
+    [pill addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(tapped)]];
+    UISwipeGestureRecognizer *up = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(dismiss)];
+    up.direction = UISwipeGestureRecognizerDirectionUp; [pill addGestureRecognizer:up];
+
+    [self.win.rootViewController.view addSubview:pill];
+    self.pill = pill;
+    pill.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.4, 0.4), CGAffineTransformMakeTranslation(0, -40));
+    pill.alpha = 0;
+    [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.72 initialSpringVelocity:0.6 options:UIViewAnimationOptionAllowUserInteraction animations:^{
+        pill.transform = CGAffineTransformIdentity; pill.alpha = 1;
+    } completion:nil];
+    NSUInteger tok = ++self.token;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (tok == self.token) [self dismiss]; });
+}
+
+- (void)tapped { [self dismiss]; [[BtHTPNPanel shared] toggle]; }
+
+- (void)dismiss {
+    UIView *pill = self.pill; if (!pill) return;
+    self.pill = nil; self.token++;
+    [UIView animateWithDuration:0.25 animations:^{
+        pill.transform = CGAffineTransformConcat(CGAffineTransformMakeScale(0.5, 0.5), CGAffineTransformMakeTranslation(0, -30)); pill.alpha = 0;
+    } completion:^(BOOL _) { [pill removeFromSuperview]; if (!self.pill) self.win.hidden = YES; }];
+}
+@end
+
+#pragma mark - Monitor (theo dõi kết nối & pin, chạy nền)
+
+@interface BtHTPNMonitor : NSObject
+@property (nonatomic, strong) NSMutableDictionary *known;     // addr -> device (đang kết nối)
+@property (nonatomic, strong) NSMutableSet *warned;           // addr đã cảnh báo pin
+@property (nonatomic) BOOL primed;
++ (instancetype)shared;
+- (void)check;
+@end
+
+@implementation BtHTPNMonitor
++ (instancetype)shared { static BtHTPNMonitor *m; static dispatch_once_t t; dispatch_once(&t, ^{ m = [BtHTPNMonitor new]; }); return m; }
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _known = [NSMutableDictionary new]; _warned = [NSMutableSet new];
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        for (NSString *n in @[@"BluetoothDeviceConnectSuccessNotification", @"BluetoothDeviceDisconnectSuccessNotification",
+                              @"BluetoothConnectionStatusChangedNotification", @"BluetoothDeviceBatteryChangedNotification",
+                              @"BluetoothPowerChangedNotification"])
+            [nc addObserver:self selector:@selector(changed:) name:n object:nil];
+        [NSTimer scheduledTimerWithTimeInterval:45 target:self selector:@selector(check) userInfo:nil repeats:YES];
+        [self check];
+        self.primed = YES;
+    }
+    return self;
+}
+
+- (void)changed:(NSNotification *)n {
+    // đợi trạng thái ổn định (AirPods báo nhiều dịch vụ liên tiếp)
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(check) object:nil];
+    dispatch_async(dispatch_get_main_queue(), ^{ [self performSelector:@selector(check) withObject:nil afterDelay:1.2]; });
+}
+
+- (void)check {
+    id bm = BM();
+    NSArray *conn = RESP(bm, "connectedDevices") ? MSG0(NSArray *, bm, "connectedDevices") : @[];
+    NSMutableDictionary *now = [NSMutableDictionary new];
+    for (id d in conn) if (DevAddr(d).length) now[DevAddr(d)] = d;
+    BOOL notifyConn = [Prefs() boolForKey:@"notifyConnect"], notifyLow = [Prefs() boolForKey:@"notifyLow"];
+    NSInteger low = [Prefs() integerForKey:@"lowLevel"] ?: 20;
+
+    if (self.primed && notifyConn) {
+        for (NSString *a in now) if (!self.known[a]) {
+            id d = now[a]; NSString *bt = BatteryText(d);
+            [[BtHTPNBanner shared] showIcon:@"headphones" tint:UIColor.systemBlueColor title:DisplayName(d)
+                                   subtitle:bt ? [@"Đã kết nối · " stringByAppendingString:bt] : @"Đã kết nối"];
+        }
+        for (NSString *a in self.known) if (!now[a]) {
+            [[BtHTPNBanner shared] showIcon:@"headphones" tint:UIColor.systemGrayColor title:DisplayName(self.known[a]) subtitle:@"Đã ngắt kết nối"];
+        }
+    }
+    for (NSString *a in self.known) if (!now[a]) [self.warned removeObject:a];
+    self.known = now;
+
+    for (NSString *a in now) {
+        id d = now[a]; int b = BatteryLevel(d);
+        int l = IntSel(d, "batteryLevelLeft"), r = IntSel(d, "batteryLevelRight");
+        int m = b; if (l > 0 && l <= 100) m = (m > 0 ? MIN(m, l) : l); if (r > 0 && r <= 100) m = (m > 0 ? MIN(m, r) : r);
+        if (m <= 0) continue;
+        if (m > low + 5) { [self.warned removeObject:a]; continue; }
+        if (m <= low && ![self.warned containsObject:a] && notifyLow) {
+            [self.warned addObject:a];
+            [[BtHTPNBanner shared] showIcon:BatterySymbol(m) tint:UIColor.systemRedColor title:[NSString stringWithFormat:@"%@ sắp hết pin", DisplayName(d)]
+                                   subtitle:BatteryText(d) ?: [NSString stringWithFormat:@"Còn %d%%", m]];
+        }
+    }
+}
+@end
+
 #pragma mark - Panel
 
-@interface BtHTPNPanel : UIViewController <UITableViewDataSource, UITableViewDelegate>
+@interface BtHTPNPanel () <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UIWindow *win;
 @property (nonatomic, strong) UIView *dim, *card;
 @property (nonatomic, strong) UITableView *table;
@@ -33,8 +236,6 @@ static NSString *DevName(id d) {
 @property (nonatomic, strong) NSMutableDictionary *pending;   // addr -> NSDate
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic) BOOL scanning;
-+ (instancetype)shared;
-- (void)toggle;
 @end
 
 @implementation BtHTPNPanel
@@ -115,7 +316,7 @@ static NSString *DevName(id d) {
         if ([n.object respondsToSelector:sel_registerName("address")]) [self.pending removeObjectForKey:DevAddr(n.object)];
     }
     if ([name containsString:@"ConnectFailed"] && [n.object respondsToSelector:sel_registerName("name")])
-        [self toast:[NSString stringWithFormat:@"Không kết nối được %@", DevName(n.object)]];
+        [self toast:[NSString stringWithFormat:@"Không kết nối được %@", DisplayName(n.object)]];
     if ([name containsString:@"DiscoveryStopped"] && self.scanning) { self.scanning = NO; }
     dispatch_async(dispatch_get_main_queue(), ^{ [self reload]; });
 }
@@ -209,10 +410,11 @@ static NSString *DevName(id d) {
 }
 
 - (void)forget:(id)d {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Quên “%@”?", DevName(d)] message:@"Bạn sẽ phải ghép đôi lại để dùng thiết bị này." preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Quên “%@”?", DisplayName(d)] message:@"Bạn sẽ phải ghép đôi lại để dùng thiết bị này." preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"Quên thiết bị" style:UIAlertActionStyleDestructive handler:^(id _) {
         id bm = BM();
+        SetNick(d, nil);
         if (RESP(bm, "unpairDevice:")) MSG1(void, bm, "unpairDevice:", d);
         else if (RESP(d, "unpair")) MSG0(void, d, "unpair");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self reload]; });
@@ -351,19 +553,25 @@ static NSString *DevName(id d) {
 
 #pragma mark table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return [self powered] ? 3 : 1; }
+// 0 = nguồn, 1 = của tôi, 2 = xung quanh, 3 = tuỳ chọn
+- (NSInteger)kind:(NSInteger)s { return [self powered] ? s : (s == 0 ? 0 : 3); }
 
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return [self powered] ? 4 : 2; }
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
+    NSInteger s = [self kind:sec];
     if (s == 0) return 1;
+    if (s == 3) return 3;
     if (s == 1) return MAX(1, (NSInteger)self.paired.count);
     return MAX(1, (NSInteger)self.nearby.count);
 }
 
-- (UIView *)tableView:(UITableView *)tv viewForHeaderInSection:(NSInteger)s {
+- (UIView *)tableView:(UITableView *)tv viewForHeaderInSection:(NSInteger)sec {
+    NSInteger s = [self kind:sec];
     if (s == 0) return nil;
     UIView *v = [UIView new];
     UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(20, 8, 220, 20)];
-    l.text = s == 1 ? @"THIẾT BỊ CỦA TÔI" : @"THIẾT BỊ XUNG QUANH";
+    l.text = s == 1 ? @"THIẾT BỊ CỦA TÔI" : (s == 2 ? @"THIẾT BỊ XUNG QUANH" : @"TUỲ CHỌN");
     l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; l.textColor = [UIColor colorWithWhite:1 alpha:0.5];
     [v addSubview:l];
     if (s == 2) {
@@ -381,12 +589,18 @@ static NSString *DevName(id d) {
     return v;
 }
 
-- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)s { return s == 0 ? 4 : 36; }
+- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)sec { return [self kind:sec] == 0 ? 4 : 36; }
 
-- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)s {
-    if (s == 2) return @"Đặt tai nghe/loa vào chế độ ghép đôi để thấy ở đây. Vuốt trái thiết bị của tôi để quên.";
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
+    NSInteger s = [self kind:sec];
+    if (s == 1 && self.paired.count) return @"Vuốt trái một thiết bị để đổi tên hoặc quên.";
+    if (s == 2) return @"Đặt tai nghe/loa vào chế độ ghép đôi để thấy ở đây.";
+    if (s == 3) return @"Thông báo hiện dưới Dynamic Island, chạm vào để mở BtHTPN.";
     return nil;
 }
+
+- (void)prefSwitch:(UISwitch *)sw { [Prefs() setBool:sw.on forKey:sw.tag == 1 ? @"notifyConnect" : @"notifyLow"]; [Prefs() synchronize]; [self.table reloadData]; }
+- (void)levelChanged:(UISegmentedControl *)sc { [Prefs() setInteger:(sc.selectedSegmentIndex + 1) * 10 forKey:@"lowLevel"]; [Prefs() synchronize]; [[BtHTPNMonitor shared] check]; }
 
 - (NSString *)symbolFor:(id)d {
     NSString *n = DevName(d).lowercaseString;
@@ -408,7 +622,8 @@ static NSString *DevName(id d) {
     return @"wave.3.right";
 }
 
-- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)rip {
+    NSIndexPath *ip = [NSIndexPath indexPathForRow:rip.row inSection:[self kind:rip.section]];
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     c.backgroundColor = [UIColor colorWithWhite:1 alpha:0.07];
     c.textLabel.textColor = UIColor.whiteColor;
@@ -425,6 +640,32 @@ static NSString *DevName(id d) {
         c.accessoryView = self.pwr; c.selectionStyle = UITableViewCellSelectionStyleNone;
         return c;
     }
+    if (ip.section == 3) {
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+        c.imageView.tintColor = UIColor.systemOrangeColor;
+        if (ip.row < 2) {
+            BOOL conn = ip.row == 0;
+            c.textLabel.text = conn ? @"Báo khi kết nối/ngắt" : @"Cảnh báo pin yếu";
+            c.detailTextLabel.text = conn ? @"Kèm % pin thiết bị" : @"Báo một lần mỗi khi tụt dưới ngưỡng";
+            c.imageView.image = [UIImage systemImageNamed:conn ? @"bell.badge.fill" : @"battery.25"];
+            c.imageView.tintColor = conn ? UIColor.systemOrangeColor : UIColor.systemRedColor;
+            UISwitch *sw = [UISwitch new]; sw.tag = conn ? 1 : 2; sw.onTintColor = UIColor.systemBlueColor;
+            sw.on = [Prefs() boolForKey:conn ? @"notifyConnect" : @"notifyLow"];
+            [sw addTarget:self action:@selector(prefSwitch:) forControlEvents:UIControlEventValueChanged];
+            c.accessoryView = sw;
+        } else {
+            c.textLabel.text = @"Ngưỡng pin yếu";
+            c.imageView.image = [UIImage systemImageNamed:@"slider.horizontal.3"];
+            UISegmentedControl *sc = [[UISegmentedControl alloc] initWithItems:@[@"10%", @"20%", @"30%"]];
+            NSInteger lv = [Prefs() integerForKey:@"lowLevel"];
+            sc.selectedSegmentIndex = MAX(0, MIN(2, lv / 10 - 1));
+            sc.enabled = [Prefs() boolForKey:@"notifyLow"];
+            [sc addTarget:self action:@selector(levelChanged:) forControlEvents:UIControlEventValueChanged];
+            sc.frame = CGRectMake(0, 0, 150, 30);
+            c.accessoryView = sc;
+        }
+        return c;
+    }
     NSArray *list = ip.section == 1 ? self.paired : self.nearby;
     if (list.count == 0) {
         c.textLabel.text = ip.section == 1 ? @"Chưa có thiết bị nào" : (self.scanning ? @"Đang tìm thiết bị…" : @"Bấm Quét để tìm thiết bị");
@@ -437,7 +678,7 @@ static NSString *DevName(id d) {
     BOOL pending = self.pending[addr] != nil;
     BOOL conn = ip.section == 1 && [self isConnected:d];
 
-    c.textLabel.text = DevName(d);
+    c.textLabel.text = DisplayName(d);
     UIImageSymbolConfiguration *ic = [UIImageSymbolConfiguration configurationWithPointSize:18 weight:UIImageSymbolWeightMedium];
     c.imageView.image = [UIImage systemImageNamed:[self symbolFor:d] withConfiguration:ic] ?: [UIImage systemImageNamed:@"wave.3.right" withConfiguration:ic];
     c.imageView.tintColor = conn ? UIColor.systemBlueColor : [UIColor colorWithWhite:1 alpha:0.6];
@@ -445,13 +686,27 @@ static NSString *DevName(id d) {
     if (ip.section == 1) {
         if (pending) c.detailTextLabel.text = conn ? @"Đang ngắt kết nối…" : @"Đang kết nối…";
         else if (conn) {
-            NSString *s = @"Đã kết nối";
-            if (RESP(d, "supportsBatteryLevel") && MSG0(BOOL, d, "supportsBatteryLevel")) {
-                int lvl = RESP(d, "batteryLevel") ? MSG0(int, d, "batteryLevel") : -1;
-                if (lvl >= 0) s = [s stringByAppendingFormat:@"  ·  Pin %d%%", lvl];
+            NSMutableAttributedString *s = [[NSMutableAttributedString alloc] initWithString:@"Đã kết nối"
+                attributes:@{NSForegroundColorAttributeName: UIColor.systemGreenColor}];
+            NSString *bt = BatteryText(d); int lvl = BatteryLevel(d);
+            if (bt) {
+                UIColor *bc = (lvl > 0 && lvl <= [Prefs() integerForKey:@"lowLevel"]) ? UIColor.systemRedColor : [UIColor colorWithWhite:1 alpha:0.75];
+                NSTextAttachment *att = [NSTextAttachment new];
+                att.image = [[UIImage systemImageNamed:BatterySymbol(lvl > 0 ? lvl : 100)] imageWithTintColor:bc renderingMode:UIImageRenderingModeAlwaysOriginal];
+                att.bounds = CGRectMake(0, -2, 20, 10);
+                [s appendAttributedString:[[NSAttributedString alloc] initWithString:@"   "]];
+                [s appendAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
+                [s appendAttributedString:[[NSAttributedString alloc] initWithString:[@" " stringByAppendingString:bt] attributes:@{NSForegroundColorAttributeName: bc}]];
             }
-            c.detailTextLabel.text = s; c.detailTextLabel.textColor = UIColor.systemGreenColor;
+            c.detailTextLabel.attributedText = s;
         } else c.detailTextLabel.text = @"Chưa kết nối";
+        if (Nick(d)) {
+            c.detailTextLabel.numberOfLines = 2;
+            NSMutableAttributedString *ds = [c.detailTextLabel.attributedText mutableCopy] ?: [[NSMutableAttributedString alloc] initWithString:c.detailTextLabel.text ?: @""];
+            [ds appendAttributedString:[[NSAttributedString alloc] initWithString:[@"\n" stringByAppendingString:DevName(d)]
+                attributes:@{NSFontAttributeName: [UIFont systemFontOfSize:11], NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.35]}]];
+            c.detailTextLabel.attributedText = ds;
+        }
     } else {
         c.detailTextLabel.text = pending ? @"Đang ghép đôi…" : addr;
     }
@@ -473,18 +728,45 @@ static NSString *DevName(id d) {
     return c;
 }
 
-- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
-    [tv deselectRowAtIndexPath:ip animated:YES];
+- (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)rip {
+    NSInteger s = [self kind:rip.section];
+    if (s == 1 && rip.row < (NSInteger)self.paired.count && Nick(self.paired[rip.row])) return 72;
+    return 60;
+}
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)rip {
+    [tv deselectRowAtIndexPath:rip animated:YES];
+    NSIndexPath *ip = [NSIndexPath indexPathForRow:rip.row inSection:[self kind:rip.section]];
     if (ip.section == 1 && ip.row < (NSInteger)self.paired.count) [self toggleDevice:self.paired[ip.row]];
     else if (ip.section == 2 && ip.row < (NSInteger)self.nearby.count) [self pairDevice:self.nearby[ip.row]];
 }
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
-    if (ip.section != 1 || ip.row >= (NSInteger)self.paired.count) return nil;
+    if ([self kind:ip.section] != 1 || ip.row >= (NSInteger)self.paired.count) return nil;
     id d = self.paired[ip.row];
     UIContextualAction *a = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Quên"
         handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { done(YES); [self forget:d]; }];
-    return [UISwipeActionsConfiguration configurationWithActions:@[a]];
+    a.image = [UIImage systemImageNamed:@"trash"];
+    UIContextualAction *r = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"Đổi tên"
+        handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { done(YES); [self renameDevice:d]; }];
+    r.image = [UIImage systemImageNamed:@"pencil"]; r.backgroundColor = UIColor.systemBlueColor;
+    UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:@[a, r]];
+    cfg.performsFirstActionWithFullSwipe = NO;
+    return cfg;
+}
+
+- (void)renameDevice:(id)d {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Đổi tên hiển thị"
+        message:[NSString stringWithFormat:@"Tên gốc: %@\nĐể trống để dùng lại tên gốc.", DevName(d)] preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = Nick(d); tf.placeholder = DevName(d);
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing; tf.autocapitalizationType = UITextAutocapitalizationTypeSentences;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+    if (Nick(d)) [ac addAction:[UIAlertAction actionWithTitle:@"Dùng tên gốc" style:UIAlertActionStyleDestructive handler:^(id _) { SetNick(d, nil); [self reload]; }]];
+    __weak UIAlertController *wac = ac;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Lưu" style:UIAlertActionStyleDefault handler:^(id _) { SetNick(d, wac.textFields.firstObject.text); [self reload]; }]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 @end
@@ -501,6 +783,6 @@ __attribute__((constructor)) static void init(void) {
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, showCB,
             CFSTR("com.htpn.bthtpn.show"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         // khởi tạo sớm để BluetoothManager kịp đồng bộ danh sách thiết bị
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ BM(); [BtHTPNPanel shared]; });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ BM(); [BtHTPNPanel shared]; [BtHTPNMonitor shared]; });
     }
 }
