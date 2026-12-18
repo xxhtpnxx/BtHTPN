@@ -1,4 +1,4 @@
-// BtHTPN 1.5.0 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.6.0 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -413,6 +413,8 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 @property (nonatomic, strong) UIViewController *sheetVC;
 @property (nonatomic, copy) NSString *sheetPassword;
 @property (nonatomic) BOOL sheetRevealed;
+@property (nonatomic, strong) NSArray *saved;       // @[@{@"ssid",@"pass",@"sec"}]
+@property (nonatomic) BOOL savedReveal;
 @end
 
 @implementation BtHTPNPanel
@@ -463,6 +465,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 - (void)reload {
     if (!self.win || self.win.hidden) return;
     if (self.mode == 1) { [self wifiReload]; return; }
+    if (self.mode == 2) { [self savedReload]; return; }
     id bm = BM();
     BOOL on = [self powered];
     [self.pwr setOn:on animated:YES];
@@ -528,11 +531,15 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     [self reload];
 }
 
-- (void)scanTapped { if (self.mode == 1) [self wifiScan]; else [self setScan:!self.scanning]; }
+- (void)scanTapped { if (self.mode == 2) { self.savedReveal = !self.savedReveal; [self reload]; } else if (self.mode == 1) [self wifiScan]; else [self setScan:!self.scanning]; }
 
 - (void)updateScanButton {
     UIButtonConfiguration *c = self.scanBtn.configuration;
-    if (self.mode == 1) {
+    if (self.mode == 2) {
+        c.title = self.savedReveal ? @"Ẩn" : @"Hiện";
+        c.image = [UIImage systemImageNamed:self.savedReveal ? @"eye.slash" : @"eye"];
+        self.scanBtn.enabled = YES;
+    } else if (self.mode == 1) {
         c.title = self.wifiScanning ? @"Đang quét" : @"Quét lại";
         c.image = [UIImage systemImageNamed:@"arrow.clockwise"];
         self.scanBtn.enabled = WFPowered() && !self.wifiScanning;
@@ -546,6 +553,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 #pragma mark actions
 
 - (void)powerChanged:(UISwitch *)s {
+    if (self.mode == 2) return;
     if (self.mode == 1) {
         WFSetPower(s.on);
         if (!s.on) { self.wifiNets = @[]; self.wifiCur = nil; }
@@ -662,7 +670,8 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
         self.dim.alpha = 1; self.card.alpha = 1; self.card.transform = CGAffineTransformIdentity;
     } completion:nil];
     [self applyMode];
-    if (self.mode == 1) [self wifiScan];
+    if (self.mode == 2) [self savedReload];
+    else if (self.mode == 1) [self wifiScan];
     else if ([self powered]) [self setScan:YES];   // tự quét khi mở
 }
 
@@ -712,7 +721,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     [close addTarget:self action:@selector(hide) forControlEvents:UIControlEventTouchUpInside];
     [self.card addSubview:close];
 
-    self.seg = [[UISegmentedControl alloc] initWithItems:@[@"Bluetooth", @"Wi‑Fi"]];
+    self.seg = [[UISegmentedControl alloc] initWithItems:@[@"Bluetooth", @"Wi‑Fi", @"Đã lưu"]];
     self.seg.selectedSegmentIndex = self.mode;
     self.seg.selectedSegmentTintColor = UIColor.systemBlueColor;
     [self.seg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor, NSFontAttributeName: [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]} forState:UIControlStateNormal];
@@ -761,7 +770,8 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     UIImageView *logo = (UIImageView *)[self.card viewWithTag:11];
     UILabel *title = (UILabel *)[self.card viewWithTag:12];
     UIImageSymbolConfiguration *ic = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightBold];
-    if (self.mode == 1) { logo.image = [UIImage systemImageNamed:@"wifi" withConfiguration:ic]; title.text = @"Wi‑Fi"; }
+    if (self.mode == 2) { logo.image = [UIImage systemImageNamed:@"key.horizontal.fill" withConfiguration:ic]; title.text = @"Mật khẩu Wi‑Fi"; }
+    else if (self.mode == 1) { logo.image = [UIImage systemImageNamed:@"wifi" withConfiguration:ic]; title.text = @"Wi‑Fi"; }
     else { logo.image = [UIImage systemImageNamed:@"dot.radiowaves.left.and.right" withConfiguration:ic]; title.text = @"Bluetooth"; }
     self.seg.selectedSegmentIndex = self.mode;
     [self updateScanButton];
@@ -774,7 +784,8 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     [self applyMode];
     [self.table setContentOffset:CGPointMake(0, -self.table.adjustedContentInset.top) animated:NO];
     [UIView transitionWithView:self.table duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{ [self reload]; } completion:nil];
-    if (self.mode == 1) [self wifiScan];
+    if (self.mode == 2) [self savedReload];
+    else if (self.mode == 1) [self wifiScan];
     else if ([self powered]) [self setScan:YES];
 }
 
@@ -877,7 +888,11 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     [box addSubview:t]; y += 30;
     UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(20, y, W - 40, 18)];
     NSString *ip4 = connected ? WFIP() : nil;
-    sub.text = ip4 ? [NSString stringWithFormat:@"%@ · %d dBm · %@", sec ?: @"Mạng mở", rssi, ip4] : [NSString stringWithFormat:@"%@ · %d dBm", sec ?: @"Mạng mở", rssi];
+    NSMutableArray *sb = [NSMutableArray arrayWithObject:(sec ?: @"Mạng mở")];
+    if (rssi != 0) [sb addObject:[NSString stringWithFormat:@"%d dBm", rssi]];
+    if (connected) [sb addObject:@"Đang kết nối"];
+    if (ip4) [sb addObject:ip4];
+    sub.text = [sb componentsJoinedByString:@" · "];
     sub.font = [UIFont systemFontOfSize:13]; sub.textColor = [UIColor colorWithWhite:1 alpha:0.5]; [box addSubview:sub]; y += 30;
 
     // QR
@@ -1044,14 +1059,69 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     return c;
 }
 
+#pragma mark Saved passwords mode
+
+- (void)savedReload {
+    self.subtitle.text = @"Mạng đã lưu trên máy này";
+    [self updateScanButton];
+    NSMutableArray *rows = [NSMutableArray new];
+    NSMutableSet *seen = [NSMutableSet new];
+    for (id n in WFKnown()) {
+        NSString *ss = WFSSID(n);
+        if (!ss.length || [seen containsObject:ss]) continue;
+        [seen addObject:ss];
+        [rows addObject:@{@"ssid": ss, @"pass": WFPassword(ss) ?: @"", @"sec": WFSecurity(n) ?: @""}];
+    }
+    [rows sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"ssid"] localizedCaseInsensitiveCompare:b[@"ssid"]]; }];
+    self.saved = rows;
+    self.subtitle.text = rows.count ? [NSString stringWithFormat:@"%lu mạng đã lưu", (unsigned long)rows.count] : @"Chưa có mạng nào được lưu";
+    [self.table reloadData];
+}
+
+- (UIView *)savedHeader:(UITableView *)tv {
+    UIView *v = [UIView new];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(20, 8, 220, 20)];
+    l.text = @"ĐÃ LƯU TRÊN MÁY NÀY"; l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; l.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+    [v addSubview:l];
+    [self.scanBtn sizeToFit];
+    CGFloat bw = MAX(self.scanBtn.bounds.size.width, 84);
+    self.scanBtn.frame = CGRectMake(tv.bounds.size.width - bw - 20, 2, bw, 30);
+    [v addSubview:self.scanBtn];
+    return v;
+}
+
+- (UITableViewCell *)savedCell:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    c.backgroundColor = [UIColor colorWithWhite:1 alpha:0.07];
+    c.textLabel.textColor = UIColor.whiteColor; c.textLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    c.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
+    c.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.55];
+    UIView *sel = [UIView new]; sel.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12]; c.selectedBackgroundView = sel;
+    if (!self.saved.count) {
+        c.textLabel.text = @"Chưa có mạng nào được lưu"; c.textLabel.font = [UIFont systemFontOfSize:15]; c.textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+        c.selectionStyle = UITableViewCellSelectionStyleNone; return c;
+    }
+    NSDictionary *r = self.saved[ip.row];
+    NSString *pass = r[@"pass"];
+    c.textLabel.text = r[@"ssid"];
+    c.imageView.image = [UIImage systemImageNamed:@"wifi" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]];
+    c.imageView.tintColor = [UIColor colorWithWhite:1 alpha:0.6];
+    if (!pass.length) { c.detailTextLabel.text = @"Chưa lấy được mật khẩu"; c.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.35]; }
+    else c.detailTextLabel.text = self.savedReveal ? pass : @"••••••••";
+    UIImageView *qr = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"qrcode" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold]]];
+    qr.tintColor = UIColor.systemBlueColor; c.accessoryView = qr;
+    return c;
+}
+
 #pragma mark table
 
 // 0 = nguồn, 1 = của tôi, 2 = xung quanh, 3 = tuỳ chọn
 - (NSInteger)kind:(NSInteger)s { return [self powered] ? s : (s == 0 ? 0 : 3); }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { if (self.mode == 1) return [self wfSections]; return [self powered] ? 4 : 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { if (self.mode == 2) return 1; if (self.mode == 1) return [self wfSections]; return [self powered] ? 4 : 2; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
+    if (self.mode == 2) return MAX(1, (NSInteger)self.saved.count);
     if (self.mode == 1) return [self wfRows:sec];
     NSInteger s = [self kind:sec];
     if (s == 0) return 1;
@@ -1061,6 +1131,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 }
 
 - (UIView *)tableView:(UITableView *)tv viewForHeaderInSection:(NSInteger)sec {
+    if (self.mode == 2) return [self savedHeader:tv];
     if (self.mode == 1) return [self wfHeader:sec tableView:tv];
     NSInteger s = [self kind:sec];
     if (s == 0) return nil;
@@ -1084,9 +1155,10 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     return v;
 }
 
-- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)sec { if (self.mode == 1) return sec == 0 ? 4 : 36; return [self kind:sec] == 0 ? 4 : 36; }
+- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)sec { if (self.mode == 2) return 36; if (self.mode == 1) return sec == 0 ? 4 : 36; return [self kind:sec] == 0 ? 4 : 36; }
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
+    if (self.mode == 2) return self.saved.count ? @"Chạm một mạng để xem mã QR, sao chép mật khẩu, hoặc quên. Bấm “Hiện” để xem tất cả mật khẩu." : nil;
     if (self.mode == 1) return sec == 2 ? @"Chạm để kết nối. Vuốt trái mạng đã lưu để xem mật khẩu/QR hoặc quên. Chạm mạng đang dùng để xem chi tiết." : nil;
     NSInteger s = [self kind:sec];
     if (s == 1 && self.paired.count) return @"Vuốt trái một thiết bị để đổi tên hoặc quên.";
@@ -1119,6 +1191,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)rip {
+    if (self.mode == 2) return [self savedCell:rip];
     if (self.mode == 1) return [self wfCell:rip];
     NSIndexPath *ip = [NSIndexPath indexPathForRow:rip.row inSection:[self kind:rip.section]];
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
@@ -1226,6 +1299,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 }
 
 - (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)rip {
+    if (self.mode == 2) return 60;
     if (self.mode == 1) return 60;
     NSInteger s = [self kind:rip.section];
     if (s == 1 && rip.row < (NSInteger)self.paired.count && Nick(self.paired[rip.row])) return 72;
@@ -1234,6 +1308,14 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)rip {
     [tv deselectRowAtIndexPath:rip animated:YES];
+    if (self.mode == 2) {
+        if (rip.row < (NSInteger)self.saved.count) {
+            NSDictionary *r = self.saved[rip.row];
+            NSString *cur = WFSSID(self.wifiCur);
+            [self showWifiCard:r[@"ssid"] security:([r[@"sec"] length] ? r[@"sec"] : nil) password:([r[@"pass"] length] ? r[@"pass"] : nil) rssi:0 connected:[r[@"ssid"] isEqualToString:cur]];
+        }
+        return;
+    }
     if (self.mode == 1) {
         if (rip.section == 1) [self wifiTapCurrent];
         else if (rip.section == 2 && rip.row < (NSInteger)[self wifiOthers].count) [self wifiTapNetwork:[self wifiOthers][rip.row]];
@@ -1245,6 +1327,14 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
 }
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    if (self.mode == 2) {
+        if (ip.row >= (NSInteger)self.saved.count) return nil;
+        NSString *ss = self.saved[ip.row][@"ssid"];
+        UIContextualAction *f = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Quên"
+            handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { done(YES); id net = WFKnownNamed(ss); if (net) WFForget(net); [self reload]; }];
+        f.image = [UIImage systemImageNamed:@"trash"];
+        return [UISwipeActionsConfiguration configurationWithActions:@[f]];
+    }
     if (self.mode == 1) {
         if (ip.section != 2 || ip.row >= (NSInteger)[self wifiOthers].count) return nil;
         id n = [self wifiOthers][ip.row];
