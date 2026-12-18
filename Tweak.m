@@ -1,8 +1,11 @@
-// BtHTPN 1.3.0 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.4.0 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <notify.h>
 #import <dlfcn.h>
+#import <ifaddrs.h>
+#import <arpa/inet.h>
+#import <net/if.h>
 
 #define MSG0(t, o, s)        ((t (*)(id, SEL))objc_msgSend)((o), sel_registerName(s))
 #define MSG1(t, o, s, a)     ((t (*)(id, SEL, __typeof__(a)))objc_msgSend)((o), sel_registerName(s), (a))
@@ -81,6 +84,7 @@ static NSString *BatterySymbol(int lvl) {
 @interface BtHTPNPanel : UIViewController
 + (instancetype)shared;
 - (void)toggle;
+- (void)reload;
 @end
 
 @implementation BtHTPNBanner
@@ -222,6 +226,121 @@ static NSString *BatterySymbol(int lvl) {
 }
 @end
 
+#pragma mark - Wi-Fi (MobileWiFi)
+
+typedef void *WFRef;
+static void *WF(const char *n) {
+    static void *h; static dispatch_once_t t;
+    dispatch_once(&t, ^{ h = dlopen("/System/Library/PrivateFrameworks/MobileWiFi.framework/MobileWiFi", RTLD_LAZY); });
+    return h ? dlsym(h, n) : NULL;
+}
+static WFRef WFManager(void) {
+    static WFRef m;
+    if (!m) {
+        WFRef (*create)(CFAllocatorRef, int) = WF("WiFiManagerClientCreate");
+        if (create) m = create(kCFAllocatorDefault, 0);
+        void (*sched)(WFRef, CFRunLoopRef, CFStringRef) = WF("WiFiManagerClientScheduleWithRunLoop");
+        if (m && sched) sched(m, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    }
+    return m;
+}
+static WFRef WFDevice(void) {
+    static WFRef d;
+    if (!d) {
+        WFRef m = WFManager(); CFArrayRef (*copy)(WFRef) = WF("WiFiManagerClientCopyDevices");
+        if (m && copy) { CFArrayRef a = copy(m); if (a) { if (CFArrayGetCount(a)) d = (WFRef)CFRetain(CFArrayGetValueAtIndex(a, 0)); CFRelease(a); } }
+    }
+    return d;
+}
+static BOOL WFPowered(void) {
+    WFRef m = WFManager();
+    Boolean (*pw)(WFRef) = WF("WiFiManagerClientGetPower");
+    return (m && pw) ? pw(m) : NO;
+}
+static void WFSetPower(BOOL on) {
+    WFRef m = WFManager();
+    void (*setp)(WFRef, CFStringRef, CFPropertyListRef) = WF("WiFiManagerClientSetProperty");
+    if (m && setp) setp(m, CFSTR("AllowEnable"), on ? kCFBooleanTrue : kCFBooleanFalse);
+    else { void (*pw)(WFRef, Boolean) = WF("WiFiManagerClientSetPower"); if (m && pw) pw(m, on); }
+}
+static NSString *WFSSID(id net) {
+    CFStringRef (*f)(WFRef) = WF("WiFiNetworkGetSSID");
+    return (net && f) ? (__bridge NSString *)f((__bridge WFRef)net) : nil;
+}
+static id WFProp(id net, NSString *k) {
+    CFTypeRef (*f)(WFRef, CFStringRef) = WF("WiFiNetworkGetProperty");
+    return (net && f) ? (__bridge id)f((__bridge WFRef)net, (__bridge CFStringRef)k) : nil;
+}
+static int WFRSSI(id net) { id v = WFProp(net, @"RSSI"); return [v isKindOfClass:NSNumber.class] ? [v intValue] : -100; }
+static NSString *WFSecurity(id net) {
+    Boolean (*wpa)(WFRef) = WF("WiFiNetworkIsWPA"), (*wep)(WFRef) = WF("WiFiNetworkIsWEP"), (*eap)(WFRef) = WF("WiFiNetworkIsEAP");
+    WFRef n = (__bridge WFRef)net;
+    if (eap && eap(n)) return @"Doanh nghiệp";
+    if (wpa && wpa(n)) return @"WPA/WPA2";
+    if (wep && wep(n)) return @"WEP";
+    return nil;   // mạng mở
+}
+static id WFCurrent(void) {
+    WFRef d = WFDevice(); WFRef (*f)(WFRef) = WF("WiFiDeviceClientCopyCurrentNetwork");
+    return (d && f) ? CFBridgingRelease(f(d)) : nil;
+}
+static NSArray *WFKnown(void) {
+    WFRef m = WFManager(); CFArrayRef (*f)(WFRef) = WF("WiFiManagerClientCopyNetworks");
+    return (m && f) ? (CFBridgingRelease(f(m)) ?: @[]) : @[];
+}
+static id WFKnownNamed(NSString *ssid) { for (id n in WFKnown()) if ([WFSSID(n) isEqualToString:ssid]) return n; return nil; }
+static NSString *WFIP(void) {
+    struct ifaddrs *ifs = NULL; NSString *ip = nil;
+    if (getifaddrs(&ifs) == 0) {
+        for (struct ifaddrs *i = ifs; i; i = i->ifa_next)
+            if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && !strcmp(i->ifa_name, "en0")) {
+                char buf[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &((struct sockaddr_in *)i->ifa_addr)->sin_addr, buf, sizeof buf);
+                ip = @(buf); break;
+            }
+        freeifaddrs(ifs);
+    }
+    return ip;
+}
+
+static void (^gScanDone)(NSArray *);
+static void WFScanCB(WFRef dev, CFArrayRef res, int err, void *ctx) {
+    NSArray *a = res ? [(__bridge NSArray *)res copy] : @[];
+    dispatch_async(dispatch_get_main_queue(), ^{ if (gScanDone) { void (^b)(NSArray *) = gScanDone; gScanDone = nil; b(a); } });
+}
+static BOOL WFScan(void (^done)(NSArray *)) {
+    WFRef d = WFDevice(); int (*f)(WFRef, CFDictionaryRef, void *, void *) = WF("WiFiDeviceClientScanAsync");
+    if (!d || !f) return NO;
+    gScanDone = [done copy];
+    f(d, (__bridge CFDictionaryRef)@{}, (void *)WFScanCB, NULL);
+    return YES;
+}
+static void (^gJoinDone)(BOOL);
+static void WFJoinCB(WFRef dev, WFRef net, CFDictionaryRef info, int err, void *ctx) {
+    dispatch_async(dispatch_get_main_queue(), ^{ if (gJoinDone) { void (^b)(BOOL) = gJoinDone; gJoinDone = nil; b(err == 0); } });
+}
+static BOOL WFJoin(id net, NSString *pw, void (^done)(BOOL)) {
+    WFRef d = WFDevice(); int (*f)(WFRef, WFRef, void *, void *) = WF("WiFiDeviceClientAssociateAsync");
+    if (!d || !f || !net) return NO;
+    if (pw.length) { void (*setpw)(WFRef, CFStringRef) = WF("WiFiNetworkSetPassword"); if (!setpw) return NO; setpw((__bridge WFRef)net, (__bridge CFStringRef)pw); }
+    gJoinDone = [done copy];
+    f(d, (__bridge WFRef)net, (void *)WFJoinCB, NULL);
+    return YES;
+}
+static void WFDisconnect(void) { WFRef d = WFDevice(); int (*f)(WFRef) = WF("WiFiDeviceClientDisassociate"); if (d && f) f(d); }
+static void WFForget(id net) {
+    WFRef m = WFManager(); void (*f)(WFRef, WFRef) = WF("WiFiManagerClientRemoveNetwork");
+    id known = WFKnownNamed(WFSSID(net)) ?: net;
+    if (m && f && known) f(m, (__bridge WFRef)known);
+}
+static CGFloat WFBarsValue(int rssi) { return rssi >= -60 ? 1.0 : (rssi >= -72 ? 0.66 : 0.33); }
+static UIImage *WFSignalImage(int rssi, CGFloat pt) {
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightSemibold];
+    if (@available(iOS 16.0, *)) return [UIImage systemImageNamed:@"wifi" variableValue:WFBarsValue(rssi) withConfiguration:c];
+    return [UIImage systemImageNamed:@"wifi" withConfiguration:c];
+}
+
+static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef u);
+
 #pragma mark - Panel
 
 @interface BtHTPNPanel () <UITableViewDataSource, UITableViewDelegate>
@@ -236,6 +355,14 @@ static NSString *BatterySymbol(int lvl) {
 @property (nonatomic, strong) NSMutableDictionary *pending;   // addr -> NSDate
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic) BOOL scanning;
+@property (nonatomic) NSInteger mode;              // 0 = Bluetooth, 1 = Wi-Fi
+@property (nonatomic, strong) UISegmentedControl *seg;
+@property (nonatomic, strong) NSArray *wifiNets;
+@property (nonatomic, strong) NSSet *wifiKnown;
+@property (nonatomic, strong) id wifiCur;
+@property (nonatomic, copy) NSString *wifiJoining;
+@property (nonatomic) BOOL wifiScanning;
+@property (nonatomic) NSUInteger ticks;
 @end
 
 @implementation BtHTPNPanel
@@ -260,6 +387,9 @@ static NSString *BatterySymbol(int lvl) {
         [nc addObserver:self selector:@selector(sspConfirm:) name:@"BluetoothPairingUserConfirmationNotification" object:nil];
         [nc addObserver:self selector:@selector(sspConfirm:) name:@"BluetoothPairingUserNumericComparisionNotification" object:nil];
         [nc addObserver:self selector:@selector(sspConfirm:) name:@"BluetoothPairingPassKeyDisplayNotification" object:nil];
+        _mode = [Prefs() integerForKey:@"mode"] == 1 ? 1 : 0;
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL, WFNetChanged,
+            CFSTR("com.apple.system.config.network_change"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     }
     return self;
 }
@@ -282,6 +412,7 @@ static NSString *BatterySymbol(int lvl) {
 
 - (void)reload {
     if (!self.win || self.win.hidden) return;
+    if (self.mode == 1) { [self wifiReload]; return; }
     id bm = BM();
     BOOL on = [self powered];
     [self.pwr setOn:on animated:YES];
@@ -347,18 +478,30 @@ static NSString *BatterySymbol(int lvl) {
     [self reload];
 }
 
-- (void)scanTapped { [self setScan:!self.scanning]; }
+- (void)scanTapped { if (self.mode == 1) [self wifiScan]; else [self setScan:!self.scanning]; }
 
 - (void)updateScanButton {
     UIButtonConfiguration *c = self.scanBtn.configuration;
-    c.title = self.scanning ? @"Dừng quét" : @"Quét";
-    c.image = [UIImage systemImageNamed:self.scanning ? @"stop.circle" : @"antenna.radiowaves.left.and.right"];
+    if (self.mode == 1) {
+        c.title = self.wifiScanning ? @"Đang quét" : @"Quét lại";
+        c.image = [UIImage systemImageNamed:@"arrow.clockwise"];
+        self.scanBtn.enabled = WFPowered() && !self.wifiScanning;
+    } else {
+        c.title = self.scanning ? @"Dừng quét" : @"Quét";
+        c.image = [UIImage systemImageNamed:self.scanning ? @"stop.circle" : @"antenna.radiowaves.left.and.right"];
+    }
     self.scanBtn.configuration = c;
 }
 
 #pragma mark actions
 
 - (void)powerChanged:(UISwitch *)s {
+    if (self.mode == 1) {
+        WFSetPower(s.on);
+        if (!s.on) { self.wifiNets = @[]; self.wifiCur = nil; }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self reload]; if (s.on) [self wifiScan]; });
+        return;
+    }
     id bm = BM();
     if (RESP(bm, "setEnabled:")) MSG1(void, bm, "setEnabled:", (BOOL)s.on);
     if (RESP(bm, "setPowered:")) MSG1(void, bm, "setPowered:", (BOOL)s.on);
@@ -468,7 +611,9 @@ static NSString *BatterySymbol(int lvl) {
     [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.85 initialSpringVelocity:0.5 options:0 animations:^{
         self.dim.alpha = 1; self.card.alpha = 1; self.card.transform = CGAffineTransformIdentity;
     } completion:nil];
-    if ([self powered]) [self setScan:YES];   // tự quét khi mở
+    [self applyMode];
+    if (self.mode == 1) [self wifiScan];
+    else if ([self powered]) [self setScan:YES];   // tự quét khi mở
 }
 
 - (void)hide {
@@ -517,6 +662,14 @@ static NSString *BatterySymbol(int lvl) {
     [close addTarget:self action:@selector(hide) forControlEvents:UIControlEventTouchUpInside];
     [self.card addSubview:close];
 
+    self.seg = [[UISegmentedControl alloc] initWithItems:@[@"Bluetooth", @"Wi‑Fi"]];
+    self.seg.selectedSegmentIndex = self.mode;
+    self.seg.selectedSegmentTintColor = UIColor.systemBlueColor;
+    [self.seg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor, NSFontAttributeName: [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]} forState:UIControlStateNormal];
+    [self.seg addTarget:self action:@selector(modeChanged:) forControlEvents:UIControlEventValueChanged];
+    self.seg.tag = 16;
+    [self.card addSubview:self.seg];
+
     self.pwr = [UISwitch new]; self.pwr.onTintColor = UIColor.systemBlueColor;
     [self.pwr addTarget:self action:@selector(powerChanged:) forControlEvents:UIControlEventValueChanged];
 
@@ -546,19 +699,220 @@ static NSString *BatterySymbol(int lvl) {
     [self.card viewWithTag:12].frame = CGRectMake(68, 18, w - 68 - 60, 26);
     [self.card viewWithTag:13].frame = CGRectMake(68, 43, w - 68 - 60, 18);
     [self.card viewWithTag:14].frame = CGRectMake(w - 48, 22, 30, 30);
-    self.table.frame = CGRectMake(0, 72, w, h - 72);
+    [self.card viewWithTag:16].frame = CGRectMake(18, 74, w - 36, 34);
+    self.table.frame = CGRectMake(0, 114, w, h - 114);
 }
 
 - (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; if (self.card) [self layoutCard]; }
+
+#pragma mark Wi-Fi mode
+
+- (void)applyMode {
+    UIImageView *logo = (UIImageView *)[self.card viewWithTag:11];
+    UILabel *title = (UILabel *)[self.card viewWithTag:12];
+    UIImageSymbolConfiguration *ic = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightBold];
+    if (self.mode == 1) { logo.image = [UIImage systemImageNamed:@"wifi" withConfiguration:ic]; title.text = @"Wi‑Fi"; }
+    else { logo.image = [UIImage systemImageNamed:@"dot.radiowaves.left.and.right" withConfiguration:ic]; title.text = @"Bluetooth"; }
+    self.seg.selectedSegmentIndex = self.mode;
+    [self updateScanButton];
+}
+
+- (void)modeChanged:(UISegmentedControl *)sc {
+    self.mode = sc.selectedSegmentIndex;
+    [Prefs() setInteger:self.mode forKey:@"mode"];
+    if (self.mode == 1 && self.scanning) [self setScan:NO];
+    [self applyMode];
+    [self.table setContentOffset:CGPointMake(0, -self.table.adjustedContentInset.top) animated:NO];
+    [UIView transitionWithView:self.table duration:0.2 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{ [self reload]; } completion:nil];
+    if (self.mode == 1) [self wifiScan];
+    else if ([self powered]) [self setScan:YES];
+}
+
+- (void)wifiReload {
+    BOOL on = WFPowered();
+    [self.pwr setOn:on animated:YES];
+    self.wifiCur = on ? WFCurrent() : nil;
+    NSMutableSet *k = [NSMutableSet new]; for (id n in WFKnown()) if (WFSSID(n)) [k addObject:WFSSID(n)];
+    self.wifiKnown = k;
+    NSString *cur = WFSSID(self.wifiCur);
+    self.subtitle.text = !on ? @"Đang tắt" : (cur ? [NSString stringWithFormat:@"Đang dùng “%@”", cur] : @"Chưa kết nối mạng nào");
+    if (++self.ticks % 10 == 0 && on && !self.wifiScanning && !self.wifiJoining) [self wifiScan]; // quét lại mỗi ~20s
+    [self updateScanButton];
+    [self.table reloadData];
+}
+
+- (void)wifiScan {
+    if (!WFPowered() || self.wifiScanning) { [self reload]; return; }
+    self.wifiScanning = YES;
+    BOOL ok = WFScan(^(NSArray *res) {
+        NSMutableDictionary *best = [NSMutableDictionary new];
+        for (id n in res) {
+            NSString *ss = WFSSID(n); if (!ss.length) continue;      // bỏ mạng ẩn
+            id old = best[ss]; if (!old || WFRSSI(n) > WFRSSI(old)) best[ss] = n;
+        }
+        self.wifiNets = [best.allValues sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+            BOOL ka = [self.wifiKnown containsObject:WFSSID(a)], kb = [self.wifiKnown containsObject:WFSSID(b)];
+            if (ka != kb) return ka ? NSOrderedAscending : NSOrderedDescending;
+            return WFRSSI(a) > WFRSSI(b) ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        self.wifiScanning = NO;
+        [self reload];
+    });
+    if (!ok) { self.wifiScanning = NO; [self toast:@"Không quét được Wi‑Fi trên máy này"]; }
+    [self reload];
+    // phòng khi callback không về
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (self.wifiScanning) { self.wifiScanning = NO; [self reload]; } });
+}
+
+- (NSArray *)wifiOthers {
+    NSString *cur = WFSSID(self.wifiCur);
+    NSMutableArray *a = [NSMutableArray new];
+    for (id n in self.wifiNets) if (![WFSSID(n) isEqualToString:cur]) [a addObject:n];
+    return a;
+}
+
+- (void)wifiJoin:(id)net password:(NSString *)pw {
+    NSString *ss = WFSSID(net);
+    self.wifiJoining = ss; [self reload];
+    BOOL ok = WFJoin(net, pw, ^(BOOL success) {
+        self.wifiJoining = nil;
+        if (!success) [self toast:pw.length ? @"Sai mật khẩu hoặc không kết nối được" : [NSString stringWithFormat:@"Không kết nối được “%@”", ss]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 800 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self reload]; });
+    });
+    if (!ok) { self.wifiJoining = nil; [self toast:@"Không hỗ trợ kết nối trên máy này"]; [self reload]; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if ([self.wifiJoining isEqualToString:ss]) { self.wifiJoining = nil; [self reload]; } });
+}
+
+- (void)wifiTapNetwork:(id)net {
+    NSString *ss = WFSSID(net);
+    if (self.wifiJoining) return;
+    id known = WFKnownNamed(ss);
+    if (known) { [self wifiJoin:known password:nil]; return; }
+    if (!WFSecurity(net)) { [self wifiJoin:net password:nil]; return; }
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Nhập mật khẩu cho “%@”", ss] message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.secureTextEntry = YES; tf.placeholder = @"Mật khẩu"; tf.clearButtonMode = UITextFieldViewModeWhileEditing; }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *wac = ac;
+    [ac addAction:[UIAlertAction actionWithTitle:@"Kết nối" style:UIAlertActionStyleDefault handler:^(id _) {
+        NSString *pw = wac.textFields.firstObject.text;
+        if (pw.length < 8 && [WFSecurity(net) isEqualToString:@"WPA/WPA2"]) { [self toast:@"Mật khẩu WPA cần ít nhất 8 ký tự"]; return; }
+        [self wifiJoin:net password:pw];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)wifiTapCurrent {
+    id cur = self.wifiCur; if (!cur) return;
+    NSString *ss = WFSSID(cur);
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:ss
+        message:[NSString stringWithFormat:@"IP: %@ · Tín hiệu %d dBm", WFIP() ?: @"—", WFRSSI(cur)] preferredStyle:UIAlertControllerStyleActionSheet];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Ngắt kết nối" style:UIAlertActionStyleDefault handler:^(id _) {
+        WFDisconnect(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self reload]; });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Quên mạng này" style:UIAlertActionStyleDestructive handler:^(id _) {
+        WFForget(cur); WFDisconnect(); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self reload]; });
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Huỷ" style:UIAlertActionStyleCancel handler:nil]];
+    ac.popoverPresentationController.sourceView = self.card;
+    ac.popoverPresentationController.sourceRect = CGRectMake(self.card.bounds.size.width / 2, 120, 1, 1);
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+// --- bảng Wi-Fi: 0 = nguồn, 1 = mạng hiện tại, 2 = mạng xung quanh
+- (NSInteger)wfSections { return WFPowered() ? 3 : 1; }
+- (NSInteger)wfRows:(NSInteger)s { if (s == 0 || s == 1) return 1; return MAX(1, (NSInteger)[self wifiOthers].count); }
+
+- (UIView *)wfHeader:(NSInteger)s tableView:(UITableView *)tv {
+    if (s == 0) return nil;
+    UIView *v = [UIView new];
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(20, 8, 220, 20)];
+    l.text = s == 1 ? @"MẠNG ĐANG DÙNG" : @"MẠNG XUNG QUANH";
+    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]; l.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+    [v addSubview:l];
+    if (s == 2) {
+        [self.scanBtn sizeToFit];
+        CGFloat bw = MAX(self.scanBtn.bounds.size.width, 96);
+        self.scanBtn.frame = CGRectMake(tv.bounds.size.width - bw - 20, 2, bw, 30);
+        [v addSubview:self.scanBtn];
+        if (self.wifiScanning) {
+            UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            sp.color = [UIColor colorWithWhite:1 alpha:0.6]; sp.transform = CGAffineTransformMakeScale(0.75, 0.75);
+            [l sizeToFit]; sp.center = CGPointMake(CGRectGetMaxX(l.frame) + 16, 18); [sp startAnimating]; [v addSubview:sp];
+        }
+    }
+    return v;
+}
+
+- (UITableViewCell *)wfCell:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    c.backgroundColor = [UIColor colorWithWhite:1 alpha:0.07];
+    c.textLabel.textColor = UIColor.whiteColor; c.textLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    c.detailTextLabel.font = [UIFont systemFontOfSize:13]; c.detailTextLabel.textColor = [UIColor colorWithWhite:1 alpha:0.5];
+    UIView *sel = [UIView new]; sel.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12]; c.selectedBackgroundView = sel;
+
+    if (ip.section == 0) {
+        BOOL on = WFPowered();
+        c.textLabel.text = @"Wi‑Fi"; c.detailTextLabel.text = on ? @"Đang bật" : @"Đang tắt";
+        c.imageView.image = [UIImage systemImageNamed:@"power"]; c.imageView.tintColor = on ? UIColor.systemBlueColor : UIColor.systemGrayColor;
+        c.accessoryView = self.pwr; c.selectionStyle = UITableViewCellSelectionStyleNone;
+        return c;
+    }
+    if (ip.section == 1) {
+        id cur = self.wifiCur;
+        if (!cur) {
+            c.textLabel.text = self.wifiJoining ? [NSString stringWithFormat:@"Đang kết nối “%@”…", self.wifiJoining] : @"Chưa kết nối mạng nào";
+            c.textLabel.font = [UIFont systemFontOfSize:15]; c.textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+            c.selectionStyle = UITableViewCellSelectionStyleNone;
+            if (self.wifiJoining) { UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium]; sp.color = UIColor.whiteColor; [sp startAnimating]; c.accessoryView = sp; }
+            return c;
+        }
+        int rssi = WFRSSI(cur);
+        c.textLabel.text = WFSSID(cur);
+        NSString *ip4 = WFIP();
+        c.detailTextLabel.text = ip4 ? [NSString stringWithFormat:@"Đã kết nối · %@", ip4] : @"Đã kết nối";
+        c.detailTextLabel.textColor = UIColor.systemGreenColor;
+        c.imageView.image = WFSignalImage(rssi, 18); c.imageView.tintColor = UIColor.systemBlueColor;
+        UIImageView *info = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"info.circle"]];
+        info.tintColor = UIColor.systemBlueColor; c.accessoryView = info;
+        return c;
+    }
+    NSArray *list = [self wifiOthers];
+    if (!list.count) {
+        c.textLabel.text = self.wifiScanning ? @"Đang tìm mạng…" : @"Không thấy mạng nào";
+        c.textLabel.font = [UIFont systemFontOfSize:15]; c.textLabel.textColor = [UIColor colorWithWhite:1 alpha:0.45];
+        c.selectionStyle = UITableViewCellSelectionStyleNone;
+        return c;
+    }
+    id n = list[ip.row]; NSString *ss = WFSSID(n); int rssi = WFRSSI(n);
+    BOOL known = [self.wifiKnown containsObject:ss];
+    NSString *sec = WFSecurity(n);
+    c.textLabel.text = ss;
+    NSMutableArray *bits = [NSMutableArray new];
+    if (known) [bits addObject:@"Đã lưu"];
+    [bits addObject:sec ?: @"Mạng mở"];
+    c.detailTextLabel.text = [bits componentsJoinedByString:@" · "];
+    if (known) c.detailTextLabel.textColor = [UIColor colorWithRed:0.45 green:0.75 blue:1 alpha:0.9];
+    c.imageView.image = WFSignalImage(rssi, 18); c.imageView.tintColor = [UIColor colorWithWhite:1 alpha:0.75];
+
+    if ([self.wifiJoining isEqualToString:ss]) {
+        UIActivityIndicatorView *sp = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        sp.color = UIColor.whiteColor; [sp startAnimating]; c.accessoryView = sp;
+    } else if (sec && !known) {
+        UIImageView *lock = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"lock.fill" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold]]];
+        lock.tintColor = [UIColor colorWithWhite:1 alpha:0.45]; c.accessoryView = lock;
+    }
+    return c;
+}
 
 #pragma mark table
 
 // 0 = nguồn, 1 = của tôi, 2 = xung quanh, 3 = tuỳ chọn
 - (NSInteger)kind:(NSInteger)s { return [self powered] ? s : (s == 0 ? 0 : 3); }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return [self powered] ? 4 : 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { if (self.mode == 1) return [self wfSections]; return [self powered] ? 4 : 2; }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)sec {
+    if (self.mode == 1) return [self wfRows:sec];
     NSInteger s = [self kind:sec];
     if (s == 0) return 1;
     if (s == 3) return 3;
@@ -567,6 +921,7 @@ static NSString *BatterySymbol(int lvl) {
 }
 
 - (UIView *)tableView:(UITableView *)tv viewForHeaderInSection:(NSInteger)sec {
+    if (self.mode == 1) return [self wfHeader:sec tableView:tv];
     NSInteger s = [self kind:sec];
     if (s == 0) return nil;
     UIView *v = [UIView new];
@@ -589,9 +944,10 @@ static NSString *BatterySymbol(int lvl) {
     return v;
 }
 
-- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)sec { return [self kind:sec] == 0 ? 4 : 36; }
+- (CGFloat)tableView:(UITableView *)tv heightForHeaderInSection:(NSInteger)sec { if (self.mode == 1) return sec == 0 ? 4 : 36; return [self kind:sec] == 0 ? 4 : 36; }
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)sec {
+    if (self.mode == 1) return sec == 2 ? @"Chạm vào mạng để kết nối. Chạm mạng đang dùng để ngắt hoặc quên." : nil;
     NSInteger s = [self kind:sec];
     if (s == 1 && self.paired.count) return @"Vuốt trái một thiết bị để đổi tên hoặc quên.";
     if (s == 2) return @"Đặt tai nghe/loa vào chế độ ghép đôi để thấy ở đây.";
@@ -623,6 +979,7 @@ static NSString *BatterySymbol(int lvl) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)rip {
+    if (self.mode == 1) return [self wfCell:rip];
     NSIndexPath *ip = [NSIndexPath indexPathForRow:rip.row inSection:[self kind:rip.section]];
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
     c.backgroundColor = [UIColor colorWithWhite:1 alpha:0.07];
@@ -729,6 +1086,7 @@ static NSString *BatterySymbol(int lvl) {
 }
 
 - (CGFloat)tableView:(UITableView *)tv heightForRowAtIndexPath:(NSIndexPath *)rip {
+    if (self.mode == 1) return 60;
     NSInteger s = [self kind:rip.section];
     if (s == 1 && rip.row < (NSInteger)self.paired.count && Nick(self.paired[rip.row])) return 72;
     return 60;
@@ -736,12 +1094,25 @@ static NSString *BatterySymbol(int lvl) {
 
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)rip {
     [tv deselectRowAtIndexPath:rip animated:YES];
+    if (self.mode == 1) {
+        if (rip.section == 1) [self wifiTapCurrent];
+        else if (rip.section == 2 && rip.row < (NSInteger)[self wifiOthers].count) [self wifiTapNetwork:[self wifiOthers][rip.row]];
+        return;
+    }
     NSIndexPath *ip = [NSIndexPath indexPathForRow:rip.row inSection:[self kind:rip.section]];
     if (ip.section == 1 && ip.row < (NSInteger)self.paired.count) [self toggleDevice:self.paired[ip.row]];
     else if (ip.section == 2 && ip.row < (NSInteger)self.nearby.count) [self pairDevice:self.nearby[ip.row]];
 }
 
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tv trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    if (self.mode == 1) {
+        if (ip.section != 2 || ip.row >= (NSInteger)[self wifiOthers].count) return nil;
+        id n = [self wifiOthers][ip.row];
+        if (![self.wifiKnown containsObject:WFSSID(n)]) return nil;
+        UIContextualAction *f = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Quên"
+            handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) { done(YES); WFForget(n); [self reload]; }];
+        return [UISwipeActionsConfiguration configurationWithActions:@[f]];
+    }
     if ([self kind:ip.section] != 1 || ip.row >= (NSInteger)self.paired.count) return nil;
     id d = self.paired[ip.row];
     UIContextualAction *a = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"Quên"
@@ -772,6 +1143,10 @@ static NSString *BatterySymbol(int lvl) {
 @end
 
 #pragma mark - entry
+
+static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef u) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [[BtHTPNPanel shared] reload]; });
+}
 
 static void showCB(CFNotificationCenterRef c, void *o, CFStringRef n, const void *obj, CFDictionaryRef u) {
     dispatch_async(dispatch_get_main_queue(), ^{ [[BtHTPNPanel shared] toggle]; });
