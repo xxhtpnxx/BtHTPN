@@ -1,4 +1,4 @@
-// BtHTPN 1.8.2 — Bluetooth panel injected into SpringBoard
+// BtHTPN 1.8.3 — Bluetooth panel injected into SpringBoard
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -709,6 +709,7 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
         self.win.rootViewController = self;
     }
     self.win.frame = UIScreen.mainScreen.bounds;
+    self.win.windowLevel = UIWindowLevelAlert + 100;
     self.win.hidden = NO;
     [self.win makeKeyAndVisible];
     [self layoutCard];
@@ -1134,29 +1135,12 @@ static void WFNetChanged(CFNotificationCenterRef c, void *o, CFStringRef n, cons
     return a;
 }
 
-- (BOOL)searchBarShouldBeginEditing:(UISearchBar *)sb { [self.win makeKeyAndVisible]; return YES; }
-- (void)searchBarTextDidBeginEditing:(UISearchBar *)sb {
+- (BOOL)searchBarShouldBeginEditing:(UISearchBar *)sb {
+    self.win.windowLevel = UIWindowLevelNormal + 1;   // mức thường để iOS bật bàn phím
     [self.win makeKeyAndVisible];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self floatBelowKeyboard]; });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self floatBelowKeyboard]; });
+    return YES;
 }
 - (void)searchBarTextDidEndEditing:(UISearchBar *)sb { self.win.windowLevel = UIWindowLevelAlert + 100; }
-
-// Hạ cửa sổ bảng xuống ngay dưới cửa sổ bàn phím để bàn phím không bị che.
-- (void)floatBelowKeyboard {
-    UIWindowLevel minK = CGFLOAT_MAX;
-    NSMutableArray *wins = [NSMutableArray new];
-    if (self.win.windowScene) [wins addObjectsFromArray:self.win.windowScene.windows];
-    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes)
-        if ([sc isKindOfClass:UIWindowScene.class]) [wins addObjectsFromArray:((UIWindowScene *)sc).windows];
-    for (UIWindow *w in wins) {
-        if (w == self.win) continue;
-        NSString *cn = NSStringFromClass(w.class);
-        if ([cn containsString:@"Keyboard"] || [cn containsString:@"TextEffects"] || [cn containsString:@"InputSetHost"])
-            minK = MIN(minK, w.windowLevel);
-    }
-    if (minK != CGFLOAT_MAX && self.win.windowLevel >= minK) self.win.windowLevel = minK - 1;
-}
 - (void)searchBar:(UISearchBar *)sb textDidChange:(NSString *)text { self.searchText = text; [self.table reloadData]; }
 - (void)searchBarSearchButtonClicked:(UISearchBar *)sb { [sb resignFirstResponder]; }
 - (void)searchBarCancelButtonClicked:(UISearchBar *)sb { sb.text = @""; self.searchText = @""; [sb resignFirstResponder]; [self.table reloadData]; }
